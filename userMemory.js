@@ -486,8 +486,8 @@ function saveConversationHistory(historyKey, turns) {
     turns: trimmed.map(t => ({ role: t.role, parts: [{ text: t.text }] })),
   };
   const keys = Object.keys(convoDb.threads);
-  if (keys.length > 350) {
-    for (const k of keys.slice(0, keys.length - 300)) delete convoDb.threads[k];
+  if (keys.length > 200) {
+    for (const k of keys.slice(0, keys.length - 180)) delete convoDb.threads[k];
   }
   scheduleConvoSave();
 }

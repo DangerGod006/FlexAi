@@ -231,7 +231,12 @@ class GuildQueue {
     this.guild = guild;
     this.textChannel = textChannel;
     this.voiceChannel = voiceChannel;
-    this.songs = [];
+    this.songs = Array.isArray(savedState.pendingQueue)
+      ? savedState.pendingQueue
+        .filter(t => t && t.title && t.url)
+        .slice(0, 25)
+        .map(t => ({ ...t, isAutoDj: false }))
+      : [];
     this.previousSongs = [];
     this.currentTrack = null;
     this.loopMode = 'off';
@@ -688,11 +693,15 @@ class GuildQueue {
 
       this.skipOnce = false;
       if (this.songs.length > 0) {
-        await this.playTrack(this.songs.shift());
+        const nextTrack = this.songs.shift();
+        this.savePendingQueue();
+        await this.playTrack(nextTrack);
       } else if (this.loopMode === 'queue' && this.previousSongs.length > 0) {
         this.songs = [...this.previousSongs];
         this.previousSongs = [];
-        await this.playTrack(this.songs.shift());
+        const nextTrack = this.songs.shift();
+        this.savePendingQueue();
+        await this.playTrack(nextTrack);
       } else if (this.autoplay) {
         await this.playNextRadioTrack();
       } else {
@@ -1065,6 +1074,58 @@ class GuildQueue {
     }, delayMs);
   }
 
+  buildQueueEmbed() {
+    const cur = this.currentTrack;
+    const elapsedSec = this.getCurrentTrackElapsedSec();
+    const elLabel = `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, '0')}`;
+    const parseSec = d => {
+      const m = String(d || '').trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})$/);
+      if (!m) return 0;
+      return (Number(m[1] || 0) * 3600) + (Number(m[2]) * 60) + Number(m[3]);
+    };
+    const totalQueueSec = this.songs.reduce((acc, s) => acc + parseSec(s.duration), 0);
+    const totalLabel = totalQueueSec > 0
+      ? (totalQueueSec >= 3600
+        ? `${Math.floor(totalQueueSec / 3600)}h ${Math.floor((totalQueueSec % 3600) / 60)}m`
+        : `${Math.floor(totalQueueSec / 60)}m ${totalQueueSec % 60}s`)
+      : 'Auto DJ ∞';
+
+    const qList = this.songs.slice(0, 10).map((s, idx) =>
+      `**${idx + 1}.** [${this.cleanTrackTitle(s.title, 48)}](${s.url}) \`[${s.duration || 'LIVE'}]\` *(by ${s.requester || 'Member'})*`
+    ).join('\n') || '*Queue is empty (24/7 Smart Radio Active)*';
+
+    const moreCount = this.songs.length > 10 ? `\n*...and **+${this.songs.length - 10}** more queued track(s)*` : '';
+    const ttsTag = this.ttsEnabled ? ' • 🎙️ VC TTS ON' : '';
+    const loopLabel = this.loopMode === 'song' ? 'Song' : this.loopMode === 'queue' ? 'Queue' : 'Off';
+
+    return new EmbedBuilder()
+      .setColor(process.env.MUSIC_COLOR || '#00E5FF')
+      .setTitle('📑 Flex AI 24/7 Studio Queue')
+      .setDescription(
+        `**Now Playing:** ${cur ? `[${this.cleanTrackTitle(cur.title, 52)}](${cur.url}) \`[${elLabel} / ${cur.duration || 'LIVE'}]\` *(by ${cur.requester || 'Auto DJ'})*` : '`Starting 24/7 Studio Radio...`'}\n\n` +
+        `**Up Next:**\n${qList}${moreCount}`
+      )
+      .setFooter({ text: `Queued: ${this.songs.length} • Est. Time: ${totalLabel} • Vol: ${this.volumePercent}% • Loop: ${loopLabel}${ttsTag}` });
+  }
+
+  savePendingQueue() {
+    try {
+      const compact = (this.songs || [])
+        .filter(t => t && !t.isAutoDj && t.title && t.url)
+        .slice(0, 25)
+        .map(t => ({
+          title: t.title,
+          url: t.url,
+          artist: t.artist || '',
+          duration: t.duration || 'LIVE',
+          thumbnail: t.thumbnail || null,
+          source: t.source || 'youtube',
+          requester: t.requester || 'Member',
+        }));
+      saveGuildMusicState(this.guild.id, { pendingQueue: compact });
+    } catch {}
+  }
+
   flushPendingVolumeSave() {
     if (this._volSaveTimer) {
       clearTimeout(this._volSaveTimer);
@@ -1180,6 +1241,7 @@ class GuildQueue {
       const j = Math.floor(Math.random() * (i + 1));
       [this.songs[i], this.songs[j]] = [this.songs[j], this.songs[i]];
     }
+    this.savePendingQueue();
     if (!skipRender) this.sendOrUpdatePlayerMessage();
   }
 
@@ -1234,6 +1296,7 @@ class GuildQueue {
     this.songs = [];
     this.previousSongs = [];
     this.currentTrack = null;
+    this.savePendingQueue();
     this.player.stop();
     try { this.connection.destroy(); } catch {}
     if (this.playerMessage) {
@@ -1554,6 +1617,7 @@ class GuildQueue {
     this.previousSongs = [];
     this.currentTrack = null;
     this.trackOffsetMs = 0;
+    this.savePendingQueue();
     this.isPaused = false;
     this.pausedAt = null;
     this.skipOnce = true;
@@ -1614,6 +1678,7 @@ async function enqueueQueryTracks(guild, voiceChannel, user, query) {
     if (rest.length) {
       queue.songs.push(...rest);
     }
+    queue.savePendingQueue();
     await queue.playTrack(first);
     if (resolved.playlistTitle || tracks.length > 1) {
       return {
@@ -1634,6 +1699,7 @@ ${starEmoji} Now playing **${first.title}** in <#${voiceChannel.id}>!${skippedNo
   }
 
   queue.songs.push(...tracks);
+  queue.savePendingQueue();
   await queue.sendOrUpdatePlayerMessage();
   if (resolved.playlistTitle || tracks.length > 1) {
     return {

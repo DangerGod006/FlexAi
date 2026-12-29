@@ -309,8 +309,10 @@ async function callGemini(userPrompt, channelId, memberContext, liveExtras, call
   // Verified fastest & sharpest model first (gemini-3-flash-preview ~1.25s with minimal thinking), with reliable fallbacks
   const models = [...new Set([
     'gemini-3-flash-preview',
+    'gemini-2.5-flash',
     'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite-preview',
+    'gemini-2.5-flash-lite',
     'gemini-3.6-flash',
     process.env.GEMINI_MODEL,
     'gemini-flash-lite-latest',

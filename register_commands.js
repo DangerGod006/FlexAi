@@ -24,7 +24,14 @@ const guildOnlyCommands = [
   new SlashCommandBuilder().setName('resume').setDescription('Resume paused music playback'),
   new SlashCommandBuilder().setName('stop').setDescription('Stop playback and clear the queue'),
   new SlashCommandBuilder().setName('queue').setDescription('Display the list of upcoming songs in the queue'),
-  new SlashCommandBuilder().setName('lyrics').setDescription('Display info for the currently playing song'),
+  new SlashCommandBuilder()
+    .setName('lyrics')
+    .setDescription('Display live lyrics for the playing track or any searched song')
+    .addStringOption(o =>
+      o.setName('song')
+        .setDescription('Optional song name (defaults to currently playing track)')
+        .setRequired(false)
+    ),
   new SlashCommandBuilder().setName('shuffle').setDescription('Randomly shuffle all songs in the current queue'),
   new SlashCommandBuilder().setName('nowplaying').setDescription('Show details of the track currently playing'),
   new SlashCommandBuilder()
@@ -212,6 +219,10 @@ const universalAppCommands = [
     .setName('mcserver')
     .setDescription('⛏️ Check live status, players & MOTD of any Minecraft server')
     .addStringOption(o => o.setName('address').setDescription('Server IP/domain (defaults to VaultOP Event Server as.vaultmc.in)').setRequired(false)),
+
+  new SlashCommandBuilder()
+    .setName('help')
+    .setDescription('❄️ Explore Flex AI Max commands, 24/7 Music, VC TTS, AI Vision & VaultOP tools'),
 ].map(cmd => cmd
   .setIntegrationTypes(ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall)
   .setContexts(InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel)

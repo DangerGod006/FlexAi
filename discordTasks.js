@@ -11,6 +11,7 @@ const { FOUNDER_ID, VAULT_OWNER_ID } = require('./respectRules');
 const { canControlMusic } = require('./musicPermissions');
 const musicSources = require('./musicSources');
 const { getQueue, createQueue, enqueueQueryTracks, getGuildMusicState, saveGuildMusicState } = require('./musicManager');
+const { fetchSongLyrics } = require('./techTools');
 const userMemory = require('./userMemory');
 const { fxEmoji } = require('./emojiHelper');
 
@@ -490,7 +491,29 @@ async function handleChatMusicTask(message, cleanText) {
   if (/^(?:queue|music\s*queue|queue\s*dikhao|what'?s\s*playing|now\s*playing|konsa\s*gaana)$/i.test(lower.trim())) {
     const q = getQueue(guild.id);
     if (!q?.currentTrack) return '🎵 Currently **24/7 Studio Radio** chal raha hai!';
-    return `🎶 **Now Playing:** [${q.currentTrack.title}](${q.currentTrack.url}) \`[${q.currentTrack.duration}]\` (Queue: \`${q.songs.length}\` songs • Vol: \`${q.volumePercent}%\`)`;
+    return { embeds: [q.buildQueueEmbed()] };
+  }
+  const lyricsM = cleanText.match(/^(?:lyrics|song\s*lyrics|gaane?\s*ke?\s*lyrics)(?:\s+(?:of|for|bhejo|dikhao|de|do))?\s*(.*)$/i)
+    || cleanText.match(/^(?:is\s+gaane\s+ke\s+lyrics|current\s+song\s+lyrics)\b(.*)$/i);
+  if (lyricsM) {
+    const q = getQueue(guild.id);
+    const searchSong = String(lyricsM[1] || '').replace(/\b(?:bhejo|dikhao|de|do)\b/gi, '').trim();
+    const title = searchSong || q?.currentTrack?.title;
+    const artist = searchSong ? '' : (q?.currentTrack?.artist || '');
+    if (!title) return '❌ Koi song abhi chal nahi raha — likho `lyrics Kesariya` ya pehle song chalao!';
+    await channel.sendTyping().catch(() => {});
+    const found = await fetchSongLyrics(title, artist);
+    if (!found) {
+      return q?.currentTrack?.url
+        ? `ℹ️ **${title}** ke lyrics index mein nahi mile.\n🔗 [Open Track](${q.currentTrack.url})`
+        : `ℹ️ **${title}** ke lyrics nahi mile — thoda clearer song + artist name try karo!`;
+    }
+    const emb = new EmbedBuilder()
+      .setColor('#00E5FF')
+      .setTitle(`❝ ${found.title}`)
+      .setDescription(`*by ${found.artist}*${found.album ? ` • \`${found.album}\`` : ''}\n\n${found.lyrics.slice(0, 3800)}${found.lyrics.length > 3800 ? '\n...(trimmed)' : ''}`)
+      .setFooter({ text: `Flex AI Lyrics • Source: ${found.source}` });
+    return { embeds: [emb] };
   }
   // Extract any direct music URL / Spotify URI or conversational play/playlist query
   const urlMatch = cleanText.match(/(?:https?:\/\/[^\s<>"]+|spotify:(?:track|album|playlist):[a-zA-Z0-9]+)/i);
@@ -615,7 +638,8 @@ async function tryFastDiscordTask(message, cleanText) {
   // 3. Music quick voice controls via chat
   const musicMsg = await handleChatMusicTask(message, s);
   if (musicMsg) {
-    await message.reply({ content: musicMsg, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+    const payload = typeof musicMsg === 'string' ? { content: musicMsg } : musicMsg;
+    await message.reply({ ...payload, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
     return true;
   }
 

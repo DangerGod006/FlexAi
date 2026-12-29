@@ -444,6 +444,80 @@ async function buildTechKnowledgeContext(query, guild, hasMemberMatch) {
   };
 }
 
+function cleanSongQueryForLyrics(rawTitle, rawArtist = '') {
+  let title = String(rawTitle || '')
+    .replace(/[\(\[]\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric(?:al)?(?:\s*video)?|visualizer|mv)|full\s*(?:video\s*)?song|video\s*song|audio\s*song|lyrical(?:\s*video)?|hd|4k|8d\s*audio|slowed|reverb|lofi)\s*[\)\]]/gi, ' ')
+    .replace(/\b(?:official\s*(?:music\s*)?video|lyrical\s*video|full\s*video)\b/gi, ' ')
+    .replace(/\|.*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const dashSplit = title.split(/\s+[-–—]\s+/);
+  let artist = String(rawArtist || '').replace(/\s*[-–—]?\s*(?:Topic|VEVO|Official|Music)$/i, '').trim();
+  if (!artist && dashSplit.length >= 2) {
+    artist = dashSplit[0].trim();
+    title = dashSplit.slice(1).join(' ').trim();
+  }
+  return {
+    title: title.slice(0, 90),
+    artist: artist.slice(0, 60),
+    combined: [title, artist].filter(Boolean).join(' ').trim().slice(0, 120),
+  };
+}
+
+async function fetchSongLyrics(rawTitle, rawArtist = '') {
+  const parsed = cleanSongQueryForLyrics(rawTitle, rawArtist);
+  if (!parsed.title) return null;
+  const cacheKey = `lyrics:${parsed.combined.toLowerCase()}`;
+  const hit = getCached(cacheKey, 30 * 60 * 1000);
+  if (hit) return hit;
+
+  // 1. Primary: LRCLIB (fast, zero-key, Bollywood + Punjabi + English)
+  const lrcList = await fetchJsonSafe(
+    `https://lrclib.net/api/search?q=${encodeURIComponent(parsed.combined)}`,
+    {},
+    4500
+  );
+  if (Array.isArray(lrcList) && lrcList.length) {
+    const pick = lrcList.find(x => (x?.plainLyrics || '').trim().length > 40)
+      || lrcList.find(x => (x?.syncedLyrics || '').trim().length > 40);
+    if (pick) {
+      const text = (pick.plainLyrics || String(pick.syncedLyrics || '').replace(/\[\d{1,2}:\d{2}(?:\.\d+)?\]\s*/g, '')).trim();
+      if (text) {
+        return setCached(cacheKey, {
+          title: pick.trackName || parsed.title,
+          artist: pick.artistName || parsed.artist || 'Unknown Artist',
+          album: pick.albumName || '',
+          lyrics: text,
+          source: 'LRCLIB',
+        });
+      }
+    }
+  }
+
+  // 2. Fallback: lyrics.ovh suggest + lookup
+  const sug = await fetchJsonSafe(`https://api.lyrics.ovh/suggest/${encodeURIComponent(parsed.title)}`, {}, 4000);
+  const firstHit = sug?.data?.[0];
+  const aName = firstHit?.artist?.name || parsed.artist;
+  const tName = firstHit?.title || parsed.title;
+  if (aName && tName) {
+    const ovh = await fetchJsonSafe(
+      `https://api.lyrics.ovh/v1/${encodeURIComponent(aName)}/${encodeURIComponent(tName)}`,
+      {},
+      4000
+    );
+    if (ovh?.lyrics && ovh.lyrics.trim().length > 30) {
+      return setCached(cacheKey, {
+        title: tName,
+        artist: aName,
+        album: firstHit?.album?.title || '',
+        lyrics: ovh.lyrics.trim(),
+        source: 'Lyrics.ovh',
+      });
+    }
+  }
+  return null;
+}
+
 module.exports = {
   fetchMcServerStatus,
   EVENT_SERVER_IP,
@@ -454,6 +528,8 @@ module.exports = {
   fetchWeather,
   fetchGoogleNews,
   fetchDuckDuckGoInstant,
+  fetchSongLyrics,
+  cleanSongQueryForLyrics,
   buildTechKnowledgeContext,
   formatGuildSnapshot,
   fetchYouTubeSearchLinks,

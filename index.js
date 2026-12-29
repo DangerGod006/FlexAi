@@ -22,6 +22,9 @@ const {
   Options,
   Events,
   EmbedBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   PermissionsBitField,
   MessageFlags,
   ActivityType,
@@ -60,7 +63,7 @@ const {
 } = require('./vaultopRoster');
 const { fetchChannelStats, checkLiveStatus, fetchChannelFeed, fetchInstagramProfile, buildYouTubePromptContext, pollLiveAndRss, refreshYouTubeBackground } = require('./vaultopYouTube');
 const { resolveMemberPhotoAsset, handleMediaButtonInteraction, markRecentPhotoChannel } = require('./memberPhotos');
-const { fetchMcServerStatus, buildMcServerEmbed, buildTechKnowledgeContext } = require('./techTools');
+const { fetchMcServerStatus, buildMcServerEmbed, buildTechKnowledgeContext, fetchSongLyrics } = require('./techTools');
 const { extractMultimodalPayload, renderQuickChartPng, generateCustomQrPng, processTextDataAttachment } = require('./dataAnalyzer');
 const userMemory = require('./userMemory');
 const {
@@ -121,6 +124,72 @@ function getAppEmojiStr(name, fallback) {
   const appEm = client.application?.emojis?.cache?.find(e => e.name === name);
   if (appEm) return appEm.animated ? `<a:${appEm.name}:${appEm.id}>` : `<:${appEm.name}:${appEm.id}>`;
   return fallback;
+}
+
+function buildHelpPayload(category = 'overview', inVaultGuild = true, client = null) {
+  const star = client?.application?.emojis?.cache?.find(e => e.name === 'flex_star');
+  const starTag = star ? (star.animated ? `<a:${star.name}:${star.id}>` : `<:${star.name}:${star.id}>`) : '❄️';
+  const cat = ['overview', 'ai', 'music', 'mod'].includes(category) ? category : 'overview';
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('help_cat:overview').setLabel('Overview').setEmoji('❄️').setStyle(cat === 'overview' ? ButtonStyle.Primary : ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('help_cat:ai').setLabel('AI & Tools').setEmoji('🤖').setStyle(cat === 'ai' ? ButtonStyle.Primary : ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('help_cat:music').setLabel('24/7 Music & TTS').setEmoji('🎵').setStyle(cat === 'music' ? ButtonStyle.Primary : ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('help_cat:mod').setLabel('Staff & Town').setEmoji('🛡️').setStyle(cat === 'mod' ? ButtonStyle.Primary : ButtonStyle.Secondary),
+  );
+
+  const emb = new EmbedBuilder()
+    .setColor('#00E5FF')
+    .setThumbnail(client?.user?.displayAvatarURL?.({ size: 256 }) || null)
+    .setTimestamp();
+
+  if (cat === 'ai') {
+    emb
+      .setTitle(`${starTag} Flex AI Max • AI, Vision, Charts & Memory`)
+      .setDescription(
+        '• **`/ask prompt:<text> [image]`** — Chat, analyze screenshots, PDFs, code, logs (`mclo.gs`, GitHub, CSV, JSON)!\n' +
+        '• **`/analyze [file] [question] [data]`** — Deep stats, PNG graphs/charts & error diagnostics.\n' +
+        '• **`/imagine prompt:<text> [style]`** — Generate custom 4K AI art.\n' +
+        '• **`/pic query:<text> [type]`** — HD pics, animated GIFs, 3D Minecraft skins.\n' +
+        '• **`/qr text:<url>`** — Instant scannable QR code PNG.\n' +
+        '• **`/memory view|add|forget|clear`** — Persistent personal memory (`"remember that..."`).\n' +
+        '• **`/remind time:<10m> message:<...>`** — Persistent pings + **Voice Message replies**!'
+      );
+  } else if (cat === 'music') {
+    emb
+      .setTitle(`🎧 Flex AI • 24/7 Non-Stop Studio Audio & Romantic VC TTS`)
+      .setDescription(
+        '• **`/play search:<name|URL>`** — YouTube, Spotify playlists, SoundCloud, Apple Music, Deezer, JioSaavn!\n' +
+        '• **`/queue` • `/nowplaying` • `/lyrics [song]`** — Live queue timing, elapsed progress & real song lyrics!\n' +
+        '• **`/skip` • `/pause` • `/resume` • `/shuffle` • `/volume <5-150>` • `/join` • `/stop`**\n' +
+        '• **`/tts on|off|voice|say|ask|volume|status|clear`** — Auto-pauses music **1s before** speaking VC chat line-by-line & resumes from the exact second!\n' +
+        '• **Per-User Language Lock (`/tts voice`):** Choose `Hindi (Hinglish)`, `English`, or `Auto Detect` personally — applies to both VC TTS & AI replies.\n' +
+        '• **Chat Shortcuts:** `play <song>`, `skip song`, `previous song`, `volume 55`, `lyrics`!'
+      );
+  } else if (cat === 'mod') {
+    emb
+      .setTitle(`🛡️ Flex AI • Staff Tools, Moderation & VaultOP Town`)
+      .setDescription(
+        '• **`/mod timeout|untimeout|warn|warnings|clearwarns|slowmode|lock|unlock|nick`**\n' +
+        '• **`/purge amount:<1-100> [user] [bots_only]`** • **`/poll question:<...> options:<a | b>`**\n' +
+        '• **`/lock` / `/unlock`** — Restrict/allow music controls for everyone.\n' +
+        '• **`/mcserver [address]`** — Live status, players & MOTD (defaults to ```as.vaultmc.in```).\n' +
+        '• **`/serverstats` • `/userinfo` • `/leaderboard`** — Live diagnostics, roles & top chatters.\n' +
+        '• **Staff Chat Shortcuts:** `steal emoji`, `move @user to <vc>`, `purge 20`, `timeout @user 10m`!'
+      );
+  } else {
+    emb
+      .setTitle(`${starTag} Flex AI Max • Command & Feature Hub`)
+      .setDescription(
+        `Welcome to **Flex AI Max**${inVaultGuild ? " inside **VaultOp's Glacier**" : ' (Personal DM / User-App Mode)'}!\n` +
+        'Use the category buttons below to inspect every feature:\n\n' +
+        '• 🤖 **AI & Tools:** Multimodal screenshots/CSV/PDF/voice-note replies, `/ask`, `/analyze`, `/imagine`, `/pic`, `/qr`, `/memory`, `/remind`\n' +
+        '• 🎵 **24/7 Music & VC TTS:** True non-stop multi-platform audio, `/lyrics`, `/queue`, romantic Hinglish + English `/tts`\n' +
+        '• 🛡️ **Staff & Town:** `/mod`, `/purge`, `/poll`, `/mcserver` (`as.vaultmc.in`), live `@vaultoplive` YT & IG sync!'
+      );
+  }
+  emb.setFooter({ text: 'Flex AI Max • Always Online 24/7' });
+  return { embeds: [emb], components: [row] };
 }
 
 function resolveDefaultMusicVoice(guild) {
@@ -222,7 +291,13 @@ client.once(Events.ClientReady, async (readyClient) => {
       console.log(`[24/7 MUSIC] Stationed Flex AI permanently in ${musicVoice.name} (${musicVoice.id})`);
       setTimeout(async () => {
         try {
-          await queue.playNextRadioTrack();
+          if (queue.songs.length > 0) {
+            const firstSaved = queue.songs.shift();
+            queue.savePendingQueue();
+            await queue.playTrack(firstSaved);
+          } else {
+            await queue.playNextRadioTrack();
+          }
           console.log('[24/7 MUSIC] Live 24/7 audio stream started cleanly.');
         } catch (e) {
           console.error('[24/7 MUSIC START ERROR]:', e.message);
@@ -572,24 +647,36 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (commandName === 'queue') {
         const queue = getQueue(guild.id);
         if (!queue || !queue.currentTrack) return interaction.reply({ content: '❌ No track currently playing!', flags: MessageFlags.Ephemeral });
-        const qList = queue.songs.slice(0, 10).map((s, idx) => `**${idx + 1}.** [${s.title}](${s.url}) \`[${s.duration}]\``).join('\n') || '*Queue is empty (24/7 Radio Active)*';
-        const qEmbed = new EmbedBuilder()
-          .setColor('#00E5FF')
-          .setTitle('📑 Flex AI Music Queue')
-          .setDescription(`**Now Playing:** [${queue.currentTrack.title}](${queue.currentTrack.url})\n\n**Up Next:**\n${qList}`)
-          .setFooter({ text: `Total Songs in Queue: ${queue.songs.length}` });
-        return interaction.reply({ embeds: [qEmbed], flags: MessageFlags.Ephemeral });
+        return interaction.reply({ embeds: [queue.buildQueueEmbed()], flags: MessageFlags.Ephemeral });
       }
 
       if (commandName === 'lyrics') {
+        const explicitSong = interaction.options.getString('song');
         const queue = getQueue(guild.id);
-        if (!queue || !queue.currentTrack) return interaction.reply({ content: '❌ No track playing right now!', flags: MessageFlags.Ephemeral });
+        const targetTitle = explicitSong || queue?.currentTrack?.title;
+        const targetArtist = explicitSong ? '' : (queue?.currentTrack?.artist || '');
+        if (!targetTitle) return interaction.reply({ content: '❌ Koi track play nahi ho raha — `/lyrics song:<naam>` do!', flags: MessageFlags.Ephemeral });
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
+        const found = await fetchSongLyrics(targetTitle, targetArtist);
+        if (!found) {
+          const fallbackEmb = new EmbedBuilder()
+            .setColor('#00E5FF')
+            .setTitle(`❝ ${targetTitle}`)
+            .setDescription(
+              `Lyrics live index mein nahi mile right now.\n` +
+              (queue?.currentTrack?.url && !explicitSong
+                ? `[Open Track on ${musicSources.detectPlatformLabel(queue.currentTrack.source || queue.currentTrack.url)}](${queue.currentTrack.url})`
+                : 'Tip: Exact song + singer name ke saath try karo (e.g. `Kesariya Arijit Singh`).')
+            )
+            .setFooter({ text: 'Flex AI • 24/7 Studio Audio' });
+          return interaction.editReply({ embeds: [fallbackEmb] }).catch(() => {});
+        }
         const lyrEmbed = new EmbedBuilder()
           .setColor('#00E5FF')
-          .setTitle(`❝ Now Playing: ${queue.currentTrack.title}`)
-          .setDescription(`**${queue.currentTrack.title}**\n*by ${queue.currentTrack.artist}*\n\n[Open on ${musicSources.detectPlatformLabel(queue.currentTrack.source || queue.currentTrack.url)}](${queue.currentTrack.url})`)
-          .setFooter({ text: 'Flex AI • 24/7 Studio Audio' });
-        return interaction.reply({ embeds: [lyrEmbed], flags: MessageFlags.Ephemeral });
+          .setTitle(`❝ ${found.title}`)
+          .setDescription(`*by ${found.artist}*${found.album ? ` • \`${found.album}\`` : ''}\n\n${found.lyrics.slice(0, 3850)}${found.lyrics.length > 3850 ? '\n...(trimmed)' : ''}`)
+          .setFooter({ text: `Flex AI Lyrics • Source: ${found.source}` });
+        return interaction.editReply({ embeds: [lyrEmbed] }).catch(() => {});
       }
 
       if (commandName === 'shuffle') {
@@ -1062,10 +1149,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (commandName === 'leaderboard') {
         return interaction.reply({ ...userMemory.buildLeaderboardEmbed(guild) });
       }
+
+      if (commandName === 'help') {
+        return interaction.reply({ ...buildHelpPayload('overview', inVaultGuild, client), flags: MessageFlags.Ephemeral });
+      }
     }
 
     // --- C. BUTTON INTERACTIONS ---
     if (interaction.isButton()) {
+      if (interaction.customId.startsWith('help_cat:')) {
+        const cat = interaction.customId.split(':')[1] || 'overview';
+        const inVault = interaction.guildId === ALLOWED_GUILD_ID && Boolean(interaction.guild);
+        return await interaction.update(buildHelpPayload(cat, inVault, client)).catch(() => {});
+      }
       if (await handleMediaButtonInteraction(interaction)) return;
       if (await handleTaskButtonInteraction(interaction)) return;
     }
@@ -1158,13 +1254,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       if (customId === 'music_queue') {
-        const qList = queue.songs.slice(0, 10).map((s, idx) => `**${idx + 1}.** [${s.title}](${s.url}) \`[${s.duration}]\``).join('\n') || 'Queue is empty (24/7 Radio Active)';
-        const qEmbed = new EmbedBuilder()
-          .setColor('#00E5FF')
-          .setTitle('📑 Flex AI Music Queue')
-          .setDescription(`**Now Playing:** [${queue.currentTrack?.title || '24/7 Radio Stream'}](${queue.currentTrack?.url || 'https://youtube.com'})\n\n**Up Next:**\n${qList}`)
-          .setFooter({ text: `Total Songs in Queue: ${queue.songs.length}` });
-        return interaction.reply({ embeds: [qEmbed], flags: MessageFlags.Ephemeral });
+        return interaction.reply({ embeds: [queue.buildQueueEmbed()], flags: MessageFlags.Ephemeral });
       }
 
       if (customId === 'music_stop') {
