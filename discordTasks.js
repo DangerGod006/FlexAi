@@ -455,6 +455,12 @@ async function handleChatMusicTask(message, cleanText) {
     q.skip();
     return '⏭️ Skipped to the next track!';
   }
+  if (/^(?:prev|previous|back|pichh?la)\s*(?:song|track|gaana)?$/i.test(lower.trim())) {
+    if (isLocked) return '🔒 **Music controls are locked!**';
+    const q = getQueue(guild.id);
+    if (!q || !q.previous()) return '❌ Pehle koi played track history mein nahi hai.';
+    return '⏮️ Previous song dubara play ho raha hai!';
+  }
   if (/^(?:pause|music\s*pause|gaana\s*roko|pause\s*(?:music|song))$/i.test(lower.trim())) {
     if (isLocked) return '🔒 **Music controls are locked!**';
     const q = getQueue(guild.id);
@@ -987,6 +993,21 @@ async function executeAiPlannedTask(message, task) {
       }
       const res = await enqueueQueryTracks(guild, vc, member.user, String(task.query).trim());
       return { ok: true, text: res.message };
+    }
+    if (act === 'music_skip' || act === 'music_pause' || act === 'music_resume' || act === 'music_volume') {
+      const state = getGuildMusicState(guild.id);
+      if (state.locked && !canControlMusic(member, guild)) {
+        return { ok: false, text: '🔒 **Music controls are locked!**' };
+      }
+      const q = getQueue(guild.id);
+      if (!q) return { ok: false, text: '❌ Koi active music queue nahi hai.' };
+      if (act === 'music_skip') { q.skip(); return { ok: true, text: '⏭️ Skipped to next track!' }; }
+      if (act === 'music_pause') { q.pause(); return { ok: true, text: '⏸️ Music paused!' }; }
+      if (act === 'music_resume') { q.resume(); return { ok: true, text: '▶️ Resumed 24/7 music!' }; }
+      if (act === 'music_volume' && Number.isFinite(Number(task.level))) {
+        const applied = q.setVolume(Number(task.level));
+        return { ok: true, text: `🔊 Volume set to \`${applied}%\`!` };
+      }
     }
     if (act === 'announce' && task.message) {
       const targetCh = resolveTargetChannel(guild, message, task.channelId);

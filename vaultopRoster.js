@@ -11,6 +11,7 @@ const {
 
 const ROSTER_FILE = path.join(__dirname, 'vaultop_roster.json');
 const UPDATES_FILE = path.join(__dirname, 'vaultop_updates.json');
+const STREAM_STATE_FILE = path.join(__dirname, 'vaultop_stream_state.json');
 
 const ANNOUNCEMENT_CHANNELS = [
   { id: '1482035127583506685', label: 'about-vault' },
@@ -336,10 +337,25 @@ function buildRosterAndServerContext(userQuery, targetUserIds = []) {
   }
 
   if (wantsEventsOrUpdates) {
+    const stState = readJson(STREAM_STATE_FILE, {});
+    const endedStream = stState?.lastEndedStream;
+    let endedStreamIst = '28 Dec 2026';
+    if (endedStream?.endedAtMs) {
+      try {
+        endedStreamIst = new Date(endedStream.endedAtMs).toLocaleDateString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+        });
+      } catch {}
+    }
+    const endedStreamTitle = endedStream?.title || 'Minecraft PvP League Grand Finals (LIVE)';
     lines.push(
-      `[VAULTOP EVENT CADENCE & UPCOMING OUTLOOK]:\n` +
-      `- Stage / Discord Scheduled Events ("Tournaments"): Usually theek-thaak / chotey-motey Sunday events OR mini events at the end of streams — daily/Sunday theek-thaak events chalte rehte hain, though har Sunday 100% fixed/confirmed nahi hota.\n` +
-      `- Big Upcoming Event Outlook (**IPC S3 — Indian PvP Championship Season 3**): Strong chance of happening around **late January (Jan ke end tak kahin)** — **NO confirmed date yet** (abhi date confirm nahi hai, never invent a fixed date!).`
+      `[VAULTOP EVENT CADENCE, PVP LEAGUE STATUS & UPCOMING OUTLOOK (LATEST OFFICIAL DATA)]:\n` +
+      `- **Minecraft PvP League (PvP Leagues / MPL) — OFFICIALLY ENDED:** PvP Leagues officially ended on **${endedStreamIst}** (the exact day of the last live stream: "${endedStreamTitle}"). Recent Shorts highlight clips posted afterwards are post-finale match highlights ONLY — PvP Leagues is **OVER**, not currently running!\n` +
+      `- **This Upcoming Sunday Status (NO PLAN):** Is waley Sunday ko **koi event/tournament plan nahi hai** (NO planned Sunday event right now). Note: Even if Discord Scheduled Events still displays a generic weekly recurring "Tournaments" placeholder (e.g. 03 Jan, 5:00 pm IST), clarify clearly that there is NO confirmed plan for this Sunday.\n` +
+      `- **IPC S3 (Indian PvP Championship Season 3) — UPDATED OUTLOOK:** Possibly in **March** (**March mein hone ke chances hain — NO confirmed exact date yet**). Previously speculated for late January, now moved/expected around **March** (never say late January, and NEVER invent a fixed date!).`
     );
     if (cachedUpdates.scheduledEvents?.length > 0) {
       const evLines = cachedUpdates.scheduledEvents.map(ev =>

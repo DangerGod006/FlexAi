@@ -44,6 +44,7 @@ let feedCache = { videos: [], streams: [], altVideos: [], updatedAt: 0 };
 let catalogDb = readJson(YT_CATALOG_FILE, { updatedAt: 0, counts: {}, items: [] });
 let streamState = readJson(STREAM_STATE_FILE, { isLive: false, currentStream: null, lastEndedStream: null, updatedAt: 0 });
 let catalogSyncInFlight = null;
+let lastPollTriggeredCatalogAt = 0;
 
 let igCache = {
   handle: INSTAGRAM_HANDLE,
@@ -471,48 +472,64 @@ async function syncFullYouTubeCatalog() {
         { channel: '@Vaultopp', tab: 'video', url: `${ALT_CHANNEL_URL}/videos` },
         { channel: '@Vaultopp', tab: 'short', url: `${ALT_CHANNEL_URL}/shorts` },
       ];
-      const results = await Promise.all(
-        tabs.map(t => runYtDlpJson(['--flat-playlist', '--dump-single-json', t.url], 25000).catch(() => null))
-      );
+      // Run sequential yt-dlp probes (1 process at a time) so 512MB container RAM never spikes from 5 concurrent Python runtimes
+      const results = [];
+      for (const t of tabs) {
+        const res = await runYtDlpJson(['--flat-playlist', '--dump-single-json', t.url], 22000).catch(() => null);
+        results.push(res);
+        await new Promise(r => setTimeout(r, 150));
+      }
 
       const rssMap = new Map();
       for (const r of [...(feedCache.videos || []), ...(feedCache.altVideos || [])]) {
         if (r?.id) rssMap.set(r.id, r);
       }
 
+      const prevItems = Array.isArray(catalogDb.items) ? catalogDb.items : [];
       const byKey = new Map();
       const counts = { mainVideos: 0, mainStreams: 0, mainShorts: 0, altVideos: 0, altShorts: 0, total: 0 };
 
       tabs.forEach((t, idx) => {
-        const entries = (results[idx]?.entries || []).filter(e => e?.id);
-        if (t.channel === '@vaultoplive' && t.tab === 'video') counts.mainVideos = entries.length;
-        if (t.channel === '@vaultoplive' && t.tab === 'stream') counts.mainStreams = entries.length;
-        if (t.channel === '@vaultoplive' && t.tab === 'short') counts.mainShorts = entries.length;
-        if (t.channel === '@Vaultopp' && t.tab === 'video') counts.altVideos = entries.length;
-        if (t.channel === '@Vaultopp' && t.tab === 'short') counts.altShorts = entries.length;
+        const freshEntries = (results[idx]?.entries || []).filter(e => e?.id);
+        const tabEntries = freshEntries.length > 0
+          ? freshEntries
+          : prevItems.filter(p => p.channel === t.channel && p.tab === t.tab);
 
-        entries.forEach((e, pos) => {
-          const rss = rssMap.get(e.id);
-          const item = {
-            id: e.id,
-            channel: t.channel,
-            tab: t.tab,
-            order: pos,
-            title: String(e.title || rss?.title || 'Untitled').trim(),
-            url: e.url || `https://www.youtube.com/watch?v=${e.id}`,
-            durationSec: Number(e.duration) || null,
-            durationText: formatDuration(e.duration),
-            viewCount: Number(e.view_count) || null,
-            liveStatus: e.live_status || rss?.liveStatus || 'none',
-            publishedAt: rss?.publishedIso || null,
-            updatedAt: rss?.updatedIso || null,
-            publishedMs: rss?.publishedMs || 0,
-            updatedMs: rss?.updatedMs || 0,
-            description: rss?.description || '',
-          };
-          const dedupKey = `${t.channel}:${e.id}`;
-          if (!byKey.has(dedupKey)) byKey.set(dedupKey, item);
-        });
+        if (t.channel === '@vaultoplive' && t.tab === 'video') counts.mainVideos = tabEntries.length;
+        if (t.channel === '@vaultoplive' && t.tab === 'stream') counts.mainStreams = tabEntries.length;
+        if (t.channel === '@vaultoplive' && t.tab === 'short') counts.mainShorts = tabEntries.length;
+        if (t.channel === '@Vaultopp' && t.tab === 'video') counts.altVideos = tabEntries.length;
+        if (t.channel === '@Vaultopp' && t.tab === 'short') counts.altShorts = tabEntries.length;
+
+        if (freshEntries.length > 0) {
+          freshEntries.forEach((e, pos) => {
+            const rss = rssMap.get(e.id);
+            const item = {
+              id: e.id,
+              channel: t.channel,
+              tab: t.tab,
+              order: pos,
+              title: String(e.title || rss?.title || 'Untitled').trim(),
+              url: e.url || `https://www.youtube.com/watch?v=${e.id}`,
+              durationSec: Number(e.duration) || null,
+              durationText: formatDuration(e.duration),
+              viewCount: Number(e.view_count) || null,
+              liveStatus: e.live_status || rss?.liveStatus || 'none',
+              publishedAt: rss?.publishedIso || null,
+              updatedAt: rss?.updatedIso || null,
+              publishedMs: rss?.publishedMs || 0,
+              updatedMs: rss?.updatedMs || 0,
+              description: rss?.description || '',
+            };
+            const dedupKey = `${t.channel}:${e.id}`;
+            if (!byKey.has(dedupKey)) byKey.set(dedupKey, item);
+          });
+        } else {
+          for (const prev of tabEntries) {
+            const dedupKey = `${prev.channel}:${prev.id}`;
+            if (!byKey.has(dedupKey)) byKey.set(dedupKey, prev);
+          }
+        }
       });
 
       const items = [...byKey.values()];
@@ -542,7 +559,9 @@ async function pollLiveAndRss() {
     const rssIds = [...(feed.videos || []), ...(feed.altVideos || [])].map(v => v.id).filter(Boolean);
     const hasNewUpload = prevKnownIds.size > 0 && rssIds.some(id => !prevKnownIds.has(id));
     const streamJustEnded = wasLive && !live.isLive;
-    if (hasNewUpload || streamJustEnded) {
+    const minGapMs = streamJustEnded ? 2 * 60 * 1000 : 8 * 60 * 1000;
+    if ((hasNewUpload || streamJustEnded) && Date.now() - lastPollTriggeredCatalogAt >= minGapMs) {
+      lastPollTriggeredCatalogAt = Date.now();
       syncFullYouTubeCatalog().catch(() => {});
     }
   } catch {}
@@ -672,6 +691,7 @@ async function buildYouTubePromptContext(userQuery) {
     lines.push(`- Matching Videos/Streams/Shorts Across Full Catalog (${counts.total || hits.length} indexed): ${hits.map(h => `[${h.channel}/${h.tab}] "${h.title}"${h.durationText ? ` (${h.durationText})` : ''}${h.viewCount ? ` [${h.viewCount} views]` : ''} ${h.url}`).join(' ; ')}`);
   }
 
+  lines.push('- PVP LEAGUES & SCHEDULE STATUS: Minecraft PvP League (PvP Leagues) OFFICIALLY ENDED on the day of the last live stream (28 Dec 2026 — "THE CHAMPIONS ARE HERE! Minecraft PvP League Grand Finals (LIVE)"). Recent Shorts match clips are post-finale highlights ONLY. Also, there is NO confirmed plan for this upcoming Sunday, and IPC S3 is expected possibly around March (no confirmed date yet — never say January).');
   lines.push('- IMPORTANT TIME & ACCURACY RULE: Compare stream/video timestamps ONLY in IST! If a stream ended within the last few hours or TODAY (IST), NEVER say "Kal" (yesterday) — say it JUST ended today/tonight with exact IST time & duration! And never invent unseen IG reel captions if Instagram does not expose individual post descriptions publicly — rely on synced YouTube Videos, Streams, Shorts, Discord #social-feeds, and announcements.');
   return lines.join('\n');
 }

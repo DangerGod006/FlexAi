@@ -618,10 +618,29 @@ async function resolve(query) {
   return res.tracks[0];
 }
 
+function getTrackTargetInput(track) {
+  if (!track) return null;
+  if (track.streamQuery) return `ytsearch1:${track.streamQuery}`;
+  if (track.url && isYtDlpSupportedSite(track.url)) return track.url;
+  if (track.title) return `ytsearch1:${track.title} ${track.artist || ''}`.trim();
+  return null;
+}
+
+async function warmTrackUrl(track) {
+  if (!track || track.source === 'local' || track.source === 'radio' || track.source === 'stream') return null;
+  const targetInput = getTrackTargetInput(track);
+  if (!targetInput) return null;
+  try {
+    return await fetchDirectAudioUrl(targetInput);
+  } catch {
+    return null;
+  }
+}
+
 function getCachedDirectUrl(key) {
   const hit = directStreamUrlCache.get(key);
   if (!hit) return null;
-  if (Date.now() - hit.at > 25 * 60 * 1000) {
+  if (Date.now() - hit.at > 20 * 60 * 1000) {
     directStreamUrlCache.delete(key);
     return null;
   }
@@ -681,6 +700,7 @@ function open(track) {
   let ff = null;
   let radioAbort = null;
   let radioReader = null;
+  let fellBackToPipe = false;
   const output = new PassThrough({ highWaterMark: 262144 });
   let stopped = false, error = '';
 
@@ -697,30 +717,58 @@ function open(track) {
     if (!stopped) output.destroy(Error(clean(e.message || e)));
   };
 
-  const launchFfmpeg = (ffInput, { useHttpSeek = false, hasPipeInput = false, cacheKey = null } = {}) => {
+  const launchFfmpeg = (ffInput, { isHttpInput = false, hasPipeInput = false, cacheKey = null, onZeroByteFallback = null } = {}) => {
     if (stopped) return;
     const args = ['-hide_banner', '-loglevel', 'error'];
-    if (useHttpSeek && seekSec > 0) {
-      args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3', '-ss', String(seekSec));
+    if (isHttpInput) {
+      args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_on_network_error', '1', '-reconnect_delay_max', '5', '-user_agent', UA);
+      if (seekSec > 0) args.push('-ss', String(seekSec));
     }
     args.push('-i', ffInput);
-    if (!useHttpSeek && seekSec > 0 && !isLiveStream) {
+    if (!isHttpInput && seekSec > 0 && !isLiveStream) {
       args.push('-ss', String(seekSec));
     }
     args.push('-vn', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1');
 
-    ff = spawn(ffmpeg, args, {
+    const child = spawn(ffmpeg, args, {
       detached: process.platform !== 'win32',
       stdio: [hasPipeInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
-    ff.on('error', err => fail('FFmpeg error (' + (err?.code || 'ERR') + '): ' + (err?.message || 'unavailable')));
-    ff.stderr.on('data', b => { error = clean(error + b); });
-    ff.stdout.pipe(output);
-    ff.on('close', code => {
-      if (code && !stopped) {
-        if (useHttpSeek && cacheKey) directStreamUrlCache.delete(cacheKey);
-        fail('Audio decode failed: ' + error);
+    ff = child;
+    let pushedBytes = 0;
+    let fallbackTriggered = false;
+    child.stdout.on('data', chunk => {
+      if (stopped || ff !== child) return;
+      pushedBytes += chunk.length;
+      if (!output.write(chunk)) {
+        child.stdout.pause();
+        output.once('drain', () => { try { child.stdout.resume(); } catch {} });
       }
+    });
+    child.stdout.on('end', () => {
+      if (stopped || ff !== child || fallbackTriggered) return;
+      if (pushedBytes === 0 && typeof onZeroByteFallback === 'function') return;
+      output.end();
+    });
+    child.on('error', err => {
+      if (stopped || ff !== child || fallbackTriggered) return;
+      if (pushedBytes === 0 && typeof onZeroByteFallback === 'function') {
+        fallbackTriggered = true;
+        onZeroByteFallback();
+        return;
+      }
+      fail('FFmpeg error (' + (err?.code || 'ERR') + '): ' + (err?.message || 'unavailable'));
+    });
+    child.stderr.on('data', b => { error = clean(error + b); });
+    child.on('close', code => {
+      if (stopped || ff !== child || fallbackTriggered) return;
+      if (cacheKey) directStreamUrlCache.delete(cacheKey);
+      if (pushedBytes === 0 && typeof onZeroByteFallback === 'function') {
+        fallbackTriggered = true;
+        onZeroByteFallback();
+        return;
+      }
+      if (code) fail('Audio decode failed: ' + error);
     });
   };
 
@@ -729,12 +777,12 @@ function open(track) {
     const file = fs.realpathSync(path.join(root, path.basename(track.file)));
     if (!file.startsWith(root + path.sep)) throw Error('Invalid local audio path.');
     input = file;
-    launchFfmpeg(input, { useHttpSeek: seekSec > 0, hasPipeInput: false });
+    launchFfmpeg(input, { isHttpInput: false, hasPipeInput: false });
   } else if (track.source === 'radio' || track.source === 'stream') {
     if (!isSafePublicUrl(track.url)) throw Error('Unsafe stream URL.');
     input = 'pipe:0';
     radioAbort = new AbortController();
-    launchFfmpeg(input, { useHttpSeek: false, hasPipeInput: true });
+    launchFfmpeg(input, { isHttpInput: false, hasPipeInput: true });
     ff.stdin.on('error', () => {});
     fetch(track.url, { headers: { 'User-Agent': UA }, signal: radioAbort.signal, redirect: 'follow' })
       .then(res => {
@@ -747,26 +795,19 @@ function open(track) {
         if (!stopped && err?.name !== 'AbortError') fail('Radio unreachable: ' + (err?.message || err));
       });
   } else {
-    let targetInput = null;
-    if (track.streamQuery) {
-      targetInput = `ytsearch1:${track.streamQuery}`;
-    } else if (track.url && isYtDlpSupportedSite(track.url)) {
-      targetInput = track.url;
-    } else if (track.title) {
-      targetInput = `ytsearch1:${track.title} ${track.artist || ''}`.trim();
-    } else {
-      throw Error('Unsupported music source.');
-    }
+    const targetInput = getTrackTargetInput(track);
+    if (!targetInput) throw Error('Unsupported music source.');
 
     const startPipeYtdlp = () => {
-      if (stopped) return;
-      const rateCap = seekSec > 0 ? '1500K' : '256K';
+      if (stopped || fellBackToPipe) return;
+      fellBackToPipe = true;
+      const rateCap = seekSec > 0 ? '1500K' : '512K';
       download = spawn(resolveYtDlpPath(), [...ytDlpArgs(false), '--limit-rate', rateCap, '--buffer-size', '16K', '-f', 'bestaudio', '-o', '-', targetInput], {
         detached: process.platform !== 'win32',
         env: getYtDlpEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      launchFfmpeg('pipe:0', { useHttpSeek: false, hasPipeInput: true });
+      launchFfmpeg('pipe:0', { isHttpInput: false, hasPipeInput: true });
       download.stderr.on('data', b => { error = clean(error + b); });
       download.on('error', err => fail('Music extractor error (' + (err?.code || 'ERR') + '): ' + (err?.message || 'unavailable')));
       download.on('close', code => { if (code && !stopped) fail('Music source failed: ' + error); });
@@ -774,21 +815,19 @@ function open(track) {
       ff.stdin.on('error', () => {});
     };
 
-    if (seekSec > 0) {
-      const cachedUrl = getCachedDirectUrl(targetInput);
-      if (cachedUrl) {
-        launchFfmpeg(cachedUrl, { useHttpSeek: true, hasPipeInput: false, cacheKey: targetInput });
-      } else {
-        fetchDirectAudioUrl(targetInput)
-          .then(directUrl => {
-            if (!stopped) launchFfmpeg(directUrl, { useHttpSeek: true, hasPipeInput: false, cacheKey: targetInput });
-          })
-          .catch(() => {
-            if (!stopped) startPipeYtdlp();
-          });
-      }
+    const cachedUrl = getCachedDirectUrl(targetInput);
+    if (cachedUrl) {
+      launchFfmpeg(cachedUrl, { isHttpInput: true, hasPipeInput: false, cacheKey: targetInput, onZeroByteFallback: startPipeYtdlp });
     } else {
-      startPipeYtdlp();
+      fetchDirectAudioUrl(targetInput)
+        .then(directUrl => {
+          if (!stopped) {
+            launchFfmpeg(directUrl, { isHttpInput: true, hasPipeInput: false, cacheKey: targetInput, onZeroByteFallback: startPipeYtdlp });
+          }
+        })
+        .catch(() => {
+          if (!stopped) startPipeYtdlp();
+        });
     }
   }
 
@@ -796,4 +835,4 @@ function open(track) {
   return { stream: output, close };
 }
 
-module.exports = { search, resolve, resolveMany, open, RADIO, ytUrl, detectPlatformLabel, isBlockedMusicContent, BLOCKED_SONG_MSG };
+module.exports = { search, resolve, resolveMany, open, warmTrackUrl, RADIO, ytUrl, detectPlatformLabel, isBlockedMusicContent, BLOCKED_SONG_MSG };

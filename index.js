@@ -19,6 +19,7 @@ const {
   Client,
   GatewayIntentBits,
   Partials,
+  Options,
   Events,
   EmbedBuilder,
   PermissionsBitField,
@@ -93,6 +94,19 @@ const client = new Client({
     Partials.Reaction,
     Partials.User,
   ],
+  makeCache: Options.cacheWithLimits({
+    ...Options.DefaultMakeCacheSettings,
+    MessageManager: 25,
+    GuildMessageManager: 25,
+    PresenceManager: 0,
+    ThreadMemberManager: 0,
+    StageInstanceManager: 10,
+    ReactionManager: 10,
+  }),
+  sweepers: {
+    ...Options.DefaultSweeperSettings,
+    messages: { interval: 300, lifetime: 900 },
+  },
 });
 
 const searchCache = new Map();
@@ -187,8 +201,8 @@ client.once(Events.ClientReady, async (readyClient) => {
       syncServerUpdates(guild).catch(() => {});
       syncPublicChatPulse(guild, [], 10).then(entries => userMemory.seedPublicPulse(entries)).catch(() => {});
     }, 3 * 60 * 1000).unref();
-    setInterval(() => pollLiveAndRss().catch(() => {}), 60 * 1000).unref();
-    setInterval(() => refreshYouTubeBackground().catch(() => {}), 10 * 60 * 1000).unref();
+    setInterval(() => pollLiveAndRss().catch(() => {}), 90 * 1000).unref();
+    setInterval(() => refreshYouTubeBackground().catch(() => {}), 15 * 60 * 1000).unref();
 
     // Enforce 3-second chat slowmode on #ai-chat automatically if missing
     const aiChatIds = (process.env.FLEX_AI_CHAT_IDS || '1584462230651543578').split(',').map(s => s.trim()).filter(Boolean);
