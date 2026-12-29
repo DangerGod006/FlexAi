@@ -1,0 +1,32 @@
+# Environment & secrets — NEVER commit!
+.env
+.env.*
+
+# Runtime caches, binaries & dependencies
+node_modules/
+bin/
+.cache/
+.npm/
+photo_cache/
+
+# Runtime logs, PIDs & archives
+*.log
+*.pid
+*.tar.gz
+*.zip
+
+# Guild & user persistent JSON state / memories — NEVER commit!
+*.json
+!package.json
+!package-lock.json
+
+# Private photos, QR images & local Windows host scripts
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.ico
+*.ps1
+*.bat
+*.vbs
