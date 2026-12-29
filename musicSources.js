@@ -818,7 +818,7 @@ function open(track) {
     const cachedUrl = getCachedDirectUrl(targetInput);
     if (cachedUrl) {
       launchFfmpeg(cachedUrl, { isHttpInput: true, hasPipeInput: false, cacheKey: targetInput, onZeroByteFallback: startPipeYtdlp });
-    } else {
+    } else if (seekSec > 0) {
       fetchDirectAudioUrl(targetInput)
         .then(directUrl => {
           if (!stopped) {
@@ -828,6 +828,8 @@ function open(track) {
         .catch(() => {
           if (!stopped) startPipeYtdlp();
         });
+    } else {
+      startPipeYtdlp();
     }
   }
 

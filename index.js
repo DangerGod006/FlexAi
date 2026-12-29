@@ -194,7 +194,8 @@ client.once(Events.ClientReady, async (readyClient) => {
       const added = userMemory.seedPublicPulse(entries);
       if (added) console.log(`[PUBLIC PULSE] Seeded ${added} recent public chat messages.`);
     }).catch(() => {});
-    refreshYouTubeBackground().catch(() => {});
+    // Delay heavy full yt-dlp catalog sync by 35s so 24/7 voice & first track get full CPU priority on startup
+    setTimeout(() => refreshYouTubeBackground().catch(() => {}), 35 * 1000).unref();
 
     setInterval(() => syncGuildRoster(guild).catch(() => {}), 15 * 60 * 1000).unref();
     setInterval(() => {
