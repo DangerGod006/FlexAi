@@ -148,4 +148,26 @@ function disrespectfulReply(text, incomingText = '', replyToLeader = false) {
   return false;
 }
 
-module.exports = { FOUNDER_ID, VAULT_OWNER_ID, normalize, classify, hasLeadershipTaunt, disrespectfulReply };
+function detectBrutalRoastMode(userId, prompt, replyToLeader = false) {
+  if (String(userId || '') !== FOUNDER_ID) return false;
+  const val = normalize(prompt);
+  if (!val || hasLeadershipTaunt(val, replyToLeader)) return false;
+  if (/\b(?:not|no|nahi|mat|don'?t)\s+(?:be\s+)?brutal(?:ly)?\b/i.test(val) || /\bnormal\s+roast\b/i.test(val)) {
+    return false;
+  }
+
+  const hasRoastIntent =
+    /\b(?:roast(?:ing|ed)?|diss|destroy|cook|flame|violate|bezzati|bezati|dhulai|bajao|baja\s*de|pel\s*de|pel|ragad|lanka\s*laga|gand\s*maar|gaand\s*maar)\b/i.test(val) ||
+    /(?:\b18\s*\+(?!\d)|\b18\s*plus\b)\s*(?:roast|mode|wal[ae]|banter)\b/i.test(val);
+  if (!hasRoastIntent) return false;
+
+  return (
+    /\bbrutal(?:ly)?\b/i.test(val) ||
+    /\bfull\s*brutal\b/i.test(val) ||
+    /\b18\s*\+(?!\d)|\b18\s*plus\b/i.test(val) ||
+    /\bno[\s-]*(?:mercy|filter|chill|limits?)\b/i.test(val) ||
+    /\b(?:unfiltered|limitless|hardcore|nuclear|adult\s*roast|nasty\s*roast|ganda\s*(?:roast|wala)|extreme\s*roast|max\s*brutal)\b/i.test(val)
+  );
+}
+
+module.exports = { FOUNDER_ID, VAULT_OWNER_ID, normalize, classify, hasLeadershipTaunt, disrespectfulReply, detectBrutalRoastMode };

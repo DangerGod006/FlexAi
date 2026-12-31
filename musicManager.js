@@ -1421,7 +1421,7 @@ class GuildQueue {
     const effectiveVoice = ttsEngine.normalizeVoiceKey(voiceKey || this.ttsVoice);
     const segments = ttsEngine.splitLanguageAwareSegments(clean, effectiveVoice, lang);
     for (const seg of segments) {
-      if (this.ttsQueue.length >= 25) this.ttsQueue.shift();
+      if (this.ttsQueue.length >= 80) this.ttsQueue.shift();
       this.ttsQueue.push({
         spokenText: seg.text,
         lang: seg.lang || null,
@@ -1433,7 +1433,7 @@ class GuildQueue {
     if (!this.isSpeakingTts) {
       this.beginTtsSessionAndSpeak().catch(e => console.warn('[TTS PROCESS]', e.message));
     }
-    return { ok: true, position: this.ttsQueue.length };
+    return { ok: true, position: this.ttsQueue.length, segmentsCount: segments.length };
   }
 
   async beginTtsSessionAndSpeak() {

@@ -327,7 +327,7 @@ function resolveTtsSpeakerName(actor) {
   return sanitizePrintableName(rawDisplay, userObj?.username || 'Player');
 }
 
-function cleanTtsBody(rawText, message = null) {
+function cleanTtsBody(rawText, message = null, { maxLen = 4000 } = {}) {
   let text = String(rawText || '').trim();
   if (!text) return '';
 
@@ -379,8 +379,8 @@ function cleanTtsBody(rawText, message = null) {
 
   if (!text) return '';
   if (hasLeadershipTaunt(text)) return '';
-  if (text.length > 260) {
-    text = text.slice(0, 256).replace(/\s+\S*$/, '').trim() + '...';
+  if (maxLen > 0 && text.length > maxLen) {
+    text = text.slice(0, maxLen - 4).replace(/\s+\S*$/, '').trim() + '...';
   }
   return text;
 }
@@ -399,7 +399,7 @@ function buildChatMessageTtsLine(message, guildDefaultVoice = DEFAULT_TTS_VOICE)
   const isFounder = message.author?.id === FOUNDER_ID || message.member?.id === FOUNDER_ID;
   const speaker = isFounder ? 'Danger X Dev' : resolveTtsSpeakerName(message.member || message.author);
   const raw = String(message.content || '').trim();
-  let spokenBody = cleanTtsBody(raw, message);
+  let spokenBody = cleanTtsBody(raw, message, { maxLen: isFounder ? 4000 : 1200 });
 
   const userPref = getUserTtsVoicePref(message.author?.id);
   const effectiveVoiceKey = userPref?.voiceKey || normalizeVoiceKey(guildDefaultVoice);
@@ -437,39 +437,44 @@ function buildChatMessageTtsLine(message, guildDefaultVoice = DEFAULT_TTS_VOICE)
   };
 }
 
-function splitLanguageAwareSegments(text, voiceKey = DEFAULT_TTS_VOICE, langHint = null) {
+function splitLanguageAwareSegments(text, voiceKey = DEFAULT_TTS_VOICE, langHint = null, maxSegmentChars = 290) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return [];
 
   const normalized = normalizeVoiceKey(voiceKey);
   const modeCfg = TTS_VOICES[normalized];
-  if (modeCfg.mode !== 'auto') {
-    return [{ text: clean, lang: modeCfg.lang === 'hinglish' ? 'hinglish' : 'en' }];
-  }
 
-  // Split only across complete sentence boundaries so short mixed phrases stay whole
-  const rawParts = clean
+  // Split across complete sentence boundaries so long roasts/answers speak completely without cutoff
+  const rawSentences = clean
     .split(/(?<=[.!?])\s+|\s*\.\.\.\s+/g)
     .map(p => p.trim())
     .filter(Boolean);
 
-  if (rawParts.length <= 1) {
-    return [{ text: clean, lang: langHint || detectTtsLanguage(clean) }];
+  const boundedPieces = [];
+  for (const part of rawSentences.length ? rawSentences : [clean]) {
+    if (part.length <= maxSegmentChars) {
+      boundedPieces.push(part);
+    } else {
+      boundedPieces.push(...splitChunks(part, maxSegmentChars));
+    }
   }
 
-  const tagged = rawParts.map((part, idx) => {
-    const l = idx === 0 && langHint ? langHint : detectTtsLanguage(part);
-    return { text: part, lang: l };
-  });
+  const fixedLang = modeCfg.mode !== 'auto'
+    ? (modeCfg.lang === 'hinglish' ? 'hinglish' : 'en')
+    : null;
 
-  // Merge consecutive same-language or tiny (<3 words) segments to keep speech smooth & limit requests
+  const tagged = boundedPieces.map((part, idx) => ({
+    text: part,
+    lang: fixedLang || (idx === 0 && langHint ? langHint : detectTtsLanguage(part)),
+  }));
+
+  // Merge adjacent short segments up to maxSegmentChars so voice switches stay natural and zero chars are lost
   const merged = [];
   for (const seg of tagged) {
     const words = seg.text.split(/\s+/).filter(Boolean).length;
-    if (merged.length > 0 && (merged[merged.length - 1].lang === seg.lang || words < 3)) {
-      merged[merged.length - 1].text = `${merged[merged.length - 1].text}... ${seg.text}`;
-    } else if (merged.length >= 3) {
-      merged[merged.length - 1].text = `${merged[merged.length - 1].text}... ${seg.text}`;
+    const prev = merged[merged.length - 1];
+    if (prev && (prev.lang === seg.lang || words < 3) && (prev.text.length + seg.text.length + 5) <= maxSegmentChars) {
+      prev.text = `${prev.text}... ${seg.text}`;
     } else {
       merged.push({ ...seg });
     }
@@ -477,12 +482,12 @@ function splitLanguageAwareSegments(text, voiceKey = DEFAULT_TTS_VOICE, langHint
   return merged;
 }
 
-function formatAiReplyForTts(rawReply, guild = null) {
+function formatAiReplyForTts(rawReply, guild = null, maxLen = 4000) {
   let text = emojisToTokens(String(rawReply || ''));
   text = text
     .replace(new RegExp(`<@!?${FOUNDER_ID}>`, 'g'), ' Danger X Dev ')
     .replace(/<@!?(\d+)>/g, (_, uid) => {
-      const m = guild?.members?.cache?.get?.(uid);
+      const m = guild?.members?.cache?.get?.(uid) || guild?.client?.users?.cache?.get?.(uid);
       return m ? ` ${resolveTtsSpeakerName(m)} ` : '';
     })
     .replace(/<#(\d+)>/g, (_, cid) => {
@@ -495,19 +500,20 @@ function formatAiReplyForTts(rawReply, guild = null) {
     .replace(/```[\s\S]*?```/g, '')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/https?:\/\/\S+/gi, '')
+    .replace(/^\s*(?:[-*•]+|\d+[.)])\s+/gm, '')
     .replace(/[*_~>#|]/g, ' ')
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, ' ')
     .replace(/\r?\n+/g, ' ... ')
     .replace(/\s+/g, ' ')
     .trim();
 
-  if (text.length > 360) {
-    text = text.slice(0, 356).replace(/\s+\S*$/, '').trim() + '...';
+  if (maxLen > 0 && text.length > maxLen) {
+    text = text.slice(0, maxLen - 4).replace(/\s+\S*$/, '').trim() + '...';
   }
   return text;
 }
 
-function shapeRomanticTtsCadence(text) {
+function shapeRomanticTtsCadence(text, maxLen = 480) {
   let out = String(text || '').replace(/\s+/g, ' ').trim();
   if (!out) return '';
   out = out
@@ -518,7 +524,7 @@ function shapeRomanticTtsCadence(text) {
     .replace(/\s*\.\.\.\s*/g, '... ')
     .replace(/\s+/g, ' ')
     .trim();
-  return out.slice(0, 420);
+  return out.length > maxLen ? out.slice(0, maxLen).replace(/\s+\S*$/, '').trim() : out;
 }
 
 function splitChunks(text, maxLen = 180) {
@@ -532,8 +538,15 @@ function splitChunks(text, maxLen = 180) {
       chunks.push(rest);
       break;
     }
-    let idx = rest.lastIndexOf(' ', maxLen);
+    const minBreak = Math.floor(maxLen * 0.45);
+    let idx = Math.max(
+      rest.lastIndexOf(', ', maxLen),
+      rest.lastIndexOf('; ', maxLen),
+      rest.lastIndexOf(': ', maxLen)
+    );
+    if (idx < minBreak) idx = rest.lastIndexOf(' ', maxLen);
     if (idx < Math.floor(maxLen * 0.4)) idx = maxLen;
+    else if (rest[idx] === ',' || rest[idx] === ';' || rest[idx] === ':') idx += 1;
     chunks.push(rest.slice(0, idx).trim());
     rest = rest.slice(idx).trim();
   }
