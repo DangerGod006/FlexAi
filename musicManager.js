@@ -264,10 +264,10 @@ class GuildQueue {
     this.reconnecting = null;
     this.voiceNotReadySince = 0;
 
-    // VC Chat TTS Reader (strictly OFF by default — enabled via /tts command)
+    // VC Chat TTS Reader (strictly OFF by default — enabled via /tts command; Hinglish default voice)
     this.ttsEnabled = false;
     this.ttsChannelId = null;
-    this.ttsVoice = ttsEngine.normalizeVoiceKey(savedState.ttsVoice);
+    this.ttsVoice = ttsEngine.normalizeVoiceKey(savedState.ttsVoiceExplicit ? savedState.ttsVoice : null);
     this.ttsVolumePercent = Number.isFinite(savedState.ttsVolume)
       ? Math.max(20, Math.min(150, Math.round(savedState.ttsVolume)))
       : 95;
@@ -1312,10 +1312,10 @@ class GuildQueue {
     return [AudioPlayerStatus.Playing, AudioPlayerStatus.Buffering].includes(this.player.state.status);
   }
 
-  setTtsVoice(voiceKey) {
+  setTtsVoice(voiceKey, { explicit = true } = {}) {
     const picked = ttsEngine.normalizeVoiceKey(voiceKey);
     this.ttsVoice = picked;
-    saveGuildMusicState(this.guild.id, { ttsVoice: picked });
+    saveGuildMusicState(this.guild.id, { ttsVoice: picked, ttsVoiceExplicit: Boolean(explicit) });
     if (this.ttsEnabled && !this.currentTrack && !this.songs.length) {
       this.schedulePlayerResync(100);
     }
@@ -1345,7 +1345,7 @@ class GuildQueue {
     this.ttsChannelId = channelId || this.ttsChannelId || this.voiceChannel.id;
     if (voiceKey) {
       this.ttsVoice = ttsEngine.normalizeVoiceKey(voiceKey);
-      saveGuildMusicState(this.guild.id, { ttsVoice: this.ttsVoice });
+      saveGuildMusicState(this.guild.id, { ttsVoice: this.ttsVoice, ttsVoiceExplicit: true });
     }
     this.networkIdle = false;
     this.emptySince = null;

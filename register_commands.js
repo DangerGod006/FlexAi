@@ -117,16 +117,26 @@ const guildOnlyCommands = [
       .addStringOption(o => o.setName('text').setDescription('What should Flex AI say in VC?').setRequired(true)))
     .addSubcommand(s => s.setName('ask').setDescription('Ask Flex AI something & hear her reply in VC')
       .addStringOption(o => o.setName('question').setDescription('Your question for Flex AI').setRequired(true)))
-    .addSubcommand(s => s.setName('voice').setDescription('Choose your preferred Hindi (Hinglish) or English voice & AI reply language')
+    .addSubcommand(s => s.setName('lang').setDescription('Quick-switch TTS language: Hinglish (Default), English, or Auto')
+      .addStringOption(o => o.setName('mode').setDescription('Select Hinglish (Default), English, or Auto language detection').setRequired(true).addChoices(
+        { name: 'Hindi (Hinglish) • Default (Swara Cute Hinglish)', value: 'hinglish_romantic' },
+        { name: 'English • Ava (Soft & Romantic)', value: 'english_romantic' },
+        { name: 'Auto Detect • Dual (Hinglish + English)', value: 'auto_romantic' }
+      ))
+      .addStringOption(o => o.setName('scope').setDescription('Apply to just you or the entire server VC?').setRequired(false).addChoices(
+        { name: 'Just Me • Personal Language (Default)', value: 'user' },
+        { name: 'Server VC Default • Everyone Without Custom Pref (Staff)', value: 'server' }
+      )))
+    .addSubcommand(s => s.setName('voice').setDescription('Choose your preferred Hindi (Hinglish Default), English, or Auto voice')
       .addStringOption(o => o.setName('preset').setDescription('Pick your preferred language / voice preset').setRequired(true).addChoices(
-        { name: 'Hindi (Hinglish) • Swara (Cute & Heart-Touching)', value: 'hinglish_romantic' },
+        { name: 'Hindi (Hinglish) • Swara (Default • Cute & Heart-Touching)', value: 'hinglish_romantic' },
         { name: 'English • Ava (Soft, Romantic & Heart-Touching)', value: 'english_romantic' },
+        { name: 'Auto Detect • Dual (Hinglish Swara + English Ava)', value: 'auto_romantic' },
         { name: 'English • Jenny (Cute Girlfriend)', value: 'jenny_cute' },
         { name: 'Hindi (Hinglish) • Neerja (Expressive Indian)', value: 'neerja_sweet' },
         { name: 'English • Emma (Warm Velvet)', value: 'emma_warm' },
-        { name: 'Auto Detect • Dual (Hinglish Swara + English Ava)', value: 'auto_romantic' },
         { name: 'Auto Sweetheart • Dual (Hinglish Swara + English Jenny)', value: 'auto_sweet_duo' },
-        { name: 'Reset Personal Setting (Follow Server Auto)', value: 'reset_personal' }
+        { name: 'Reset Personal Setting (Follow Server Default Hinglish)', value: 'reset_personal' }
       ))
       .addStringOption(o => o.setName('scope').setDescription('Apply to just you or the entire VC default?').setRequired(false).addChoices(
         { name: 'Just Me • My Voice & AI Language (Default)', value: 'user' },

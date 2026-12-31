@@ -10,7 +10,7 @@ const { hasLeadershipTaunt } = require('./respectRules');
 
 const FOUNDER_ID = '1332221327959920691'; // DANGERxDEV
 const VAULT_OWNER_ID = '750991421464379402'; // Vault_OP
-const DEFAULT_TTS_VOICE = 'auto_romantic';
+const DEFAULT_TTS_VOICE = 'hinglish_romantic';
 const USER_PREFS_FILE = path.join(__dirname, 'tts_user_prefs.json');
 
 const TTS_VOICES = {
@@ -213,6 +213,22 @@ function getUserTtsVoicePref(userId) {
   const voiceCfg = TTS_VOICES[voiceKey];
   const preferredLanguage = voiceCfg.lang === 'hinglish' ? 'hinglish' : voiceCfg.lang === 'en' ? 'en' : 'auto';
   return { voiceKey, voiceCfg, lang: preferredLanguage, preferredLanguage, label: voiceCfg.label };
+}
+
+function resolveEffectiveTtsPref(userId, guildVoiceKey = DEFAULT_TTS_VOICE) {
+  const personal = getUserTtsVoicePref(userId);
+  if (personal) return { ...personal, isPersonal: true };
+  const voiceKey = normalizeVoiceKey(guildVoiceKey);
+  const voiceCfg = TTS_VOICES[voiceKey] || TTS_VOICES[DEFAULT_TTS_VOICE];
+  const preferredLanguage = voiceCfg.lang === 'hinglish' ? 'hinglish' : voiceCfg.lang === 'en' ? 'en' : 'auto';
+  return {
+    voiceKey,
+    voiceCfg,
+    lang: preferredLanguage,
+    preferredLanguage,
+    label: voiceCfg.label,
+    isPersonal: false,
+  };
 }
 
 function setUserTtsVoicePref(userId, presetKey) {
@@ -704,6 +720,7 @@ module.exports = {
   TTS_VOICES,
   normalizeVoiceKey,
   getUserTtsVoicePref,
+  resolveEffectiveTtsPref,
   setUserTtsVoicePref,
   getVoiceDisplayInfo,
   detectTtsLanguage,

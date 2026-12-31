@@ -656,13 +656,15 @@ async function handleAiMessage(message, client, overridePrompt = null, opts = {}
   const userMemCtx = userMemory.getMemoryPromptContext(message.author.id);
   const guildBehaviorCtx = userMemory.getGuildBehaviorContext(queryText, targetUserIds);
   const ttsEngine = require('./ttsEngine');
-  const ttsUserPref = ttsEngine.getUserTtsVoicePref(message.author?.id);
+  const ttsUserPref = opts?.ttsVoiceMode
+    ? ttsEngine.resolveEffectiveTtsPref(message.author?.id, opts?.guildTtsVoice || ttsEngine.DEFAULT_TTS_VOICE)
+    : ttsEngine.getUserTtsVoicePref(message.author?.id);
   const isBrutalRoast = detectBrutalRoastMode(message.author?.id, queryText, replyToLeader);
   const brutalDirective = isBrutalRoast ? buildBrutalRoastDirective(Boolean(opts?.ttsVoiceMode)) : '';
   const userLangRule = ttsUserPref?.preferredLanguage === 'hinglish'
-    ? '[USER PREFERRED LANGUAGE LOCK — HINGLISH]: This user explicitly selected Hindi (Hinglish) as their personal AI & Voice language via /tts voice. Reply in natural casual Hinglish (Roman Hindi) unless they explicitly request another language right now!'
+    ? '[USER PREFERRED LANGUAGE LOCK — HINGLISH]: Reply strictly in natural, expressive Hinglish (Roman Hindi — Hindi means Hinglish) unless explicitly requested otherwise.'
     : ttsUserPref?.preferredLanguage === 'en'
-      ? '[USER PREFERRED LANGUAGE LOCK — ENGLISH]: This user explicitly selected English as their personal AI & Voice language via /tts voice. Reply strictly in pure natural English unless they explicitly request another language right now!'
+      ? '[USER PREFERRED LANGUAGE LOCK — ENGLISH]: Reply strictly in pure natural English unless explicitly requested otherwise.'
       : '';
   const vcVoicePrompt = opts?.ttsVoiceMode
     ? buildVcVoicePrompt({ ttsUserPref, isBrutalRoast, queryText })

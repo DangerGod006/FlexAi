@@ -508,15 +508,15 @@ client.on(Events.MessageCreate, async (message) => {
 
   // VC Chat TTS Mode: when /tts on is active, auto-pauses music 1s before speaking & resumes right where it stopped!
   if (ttsActiveInChannel && !isBangCmd) {
-    const userTtsPref = ttsEngine.getUserTtsVoicePref(message.author.id);
-    const activeVoiceKey = userTtsPref?.voiceKey || queue.ttsVoice;
+    const userTtsPref = ttsEngine.resolveEffectiveTtsPref(message.author.id, queue.ttsVoice);
+    const activeVoiceKey = userTtsPref.voiceKey;
     const strippedMention = rawBody.replace(new RegExp(`<@!?${client.user.id}>`, 'g'), '').trim();
     const directSpeakMatch = addressed ? strippedMention.match(/^(?:flex\s+)?(?:say|bol|bolo|speak)\s+([\s\S]+)$/i) : null;
     if (directSpeakMatch) {
       const canSay = !getGuildMusicState(message.guild.id).locked || canControlMusic(message.member, message.guild);
       const customSpeech = canSay ? ttsEngine.cleanTtsBody(directSpeakMatch[1], message, { maxLen: 4000 }) : '';
       if (customSpeech) {
-        queue.enqueueTtsSpeech(customSpeech, { label: 'Custom Voice', voiceKey: activeVoiceKey, lang: userTtsPref?.lang === 'auto' ? null : userTtsPref?.lang || null });
+        queue.enqueueTtsSpeech(customSpeech, { label: 'Custom Voice', voiceKey: activeVoiceKey, lang: userTtsPref.lang === 'auto' ? null : userTtsPref.lang });
         message.react('🎙️').catch(() => {});
       }
       return;
@@ -527,13 +527,14 @@ client.on(Events.MessageCreate, async (message) => {
       try {
         await handleAiMessage(message, client, null, {
           ttsVoiceMode: true,
+          guildTtsVoice: queue.ttsVoice,
           onReplyText: async (replyTxt) => {
             const spoken = ttsEngine.formatAiReplyForTts(replyTxt, message.guild, 4000);
             if (spoken) {
               queue.enqueueTtsSpeech(spoken, {
                 label: 'Flex AI Reply',
                 voiceKey: activeVoiceKey,
-                lang: userTtsPref?.lang === 'auto' ? null : userTtsPref?.lang || null,
+                lang: userTtsPref.lang === 'auto' ? null : userTtsPref.lang,
               });
             }
           },
@@ -899,16 +900,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       if (commandName === 'tts') {
         const sub = interaction.options.getSubcommand();
-        const scopeOpt = sub === 'voice' ? (interaction.options.getString('scope') || 'user') : null;
-        // Every user can freely configure their own personal Hindi/English language & voice preference!
-        const allowLocked = sub === 'status' || (sub === 'voice' && scopeOpt === 'user');
+        const scopeOpt = (sub === 'voice' || sub === 'lang') ? (interaction.options.getString('scope') || 'user') : null;
+        // Every user can freely configure their own personal Hindi/English/Auto language & voice preference!
+        const allowLocked = sub === 'status' || ((sub === 'voice' || sub === 'lang') && scopeOpt === 'user');
         if (isLocked && !canControlMusic(member, guild) && !allowLocked) {
-          return interaction.reply({ content: '🔒 Music/TTS controls are locked right now (Staff/VIP required)! You can still set your own language with `/tts voice`.', flags: MessageFlags.Ephemeral });
+          return interaction.reply({ content: '🔒 Music/TTS controls are locked right now (Staff/VIP required)! You can still switch your own language with `/tts lang` or `/tts voice`.', flags: MessageFlags.Ephemeral });
         }
 
         let queue = getQueue(guild.id);
         if (sub === 'status') {
-          const voiceInfo = ttsEngine.getVoiceDisplayInfo(queue?.ttsVoice || state.ttsVoice || ttsEngine.DEFAULT_TTS_VOICE);
+          const voiceInfo = ttsEngine.getVoiceDisplayInfo(queue?.ttsVoice || (state.ttsVoiceExplicit ? state.ttsVoice : ttsEngine.DEFAULT_TTS_VOICE));
           const myPref = ttsEngine.getUserTtsVoicePref(interaction.user.id);
           const chId = queue?.ttsChannelId || queue?.voiceChannel?.id || state.voiceChannelId;
           const activeFlag = Boolean(queue?.ttsEnabled);
@@ -919,9 +920,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
             content:
               `🎙️ **Flex AI VC TTS Status**\n` +
               `• **VC Mode:** ${modeText}\n` +
-              `• **Server Voice Preset:** \`${voiceInfo.primary.label}\`\n` +
+              `• **Server Voice Default:** \`${voiceInfo.primary.label}\`\n` +
               (voiceInfo.isDual ? `• **Auto Mapping:** ${voiceInfo.summaryLine}\n` : '') +
-              `• **Your Personal Lock:** ${myPref ? `🔒 \`${myPref.label}\`` : '✨ `Following Server Auto` (use `/tts voice` to set Hindi/English!)'}\n` +
+              `• **Your Personal Lock:** ${myPref ? `🔒 \`${myPref.label}\`` : '✨ `Following Server Default` (switch anytime via `/tts lang` or `/tts voice`!)'}\n` +
               `• **Speech Volume:** \`${queue?.ttsVolumePercent || state.ttsVolume || 95}%\`\n` +
               `• **Monitored Chat:** ${chId ? `<#${chId}>` : 'Not joined'}\n` +
               `• **Queued Lines:** \`${queue?.ttsQueue?.length || 0}\``,
@@ -929,12 +930,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
           });
         }
 
-        if (sub === 'voice' && scopeOpt === 'user') {
-          const preset = interaction.options.getString('preset', true);
+        if ((sub === 'voice' || sub === 'lang') && scopeOpt === 'user') {
+          const preset = interaction.options.getString(sub === 'lang' ? 'mode' : 'preset', true);
           const res = ttsEngine.setUserTtsVoicePref(interaction.user.id, preset);
           if (res.cleared) {
             return interaction.reply({
-              content: '✨ **Personal Voice Reset!** Ab Flex AI tumhari messages & AI replies me server auto Hinglish/English detection use karegi.',
+              content: '✨ **Personal Voice Reset!** Ab Flex AI server default voice use karegi (Default: **Hindi/Hinglish Swara**).',
               flags: MessageFlags.Ephemeral,
             });
           }
@@ -985,17 +986,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
           });
         }
 
-        if (sub === 'voice') {
-          const preset = interaction.options.getString('preset', true);
+        if (sub === 'voice' || sub === 'lang') {
+          const preset = interaction.options.getString(sub === 'lang' ? 'mode' : 'preset', true);
           if (preset === 'reset_personal') {
             ttsEngine.setUserTtsVoicePref(interaction.user.id, 'reset_personal');
-            const cfg = queue.setTtsVoice('auto_romantic');
+            const cfg = queue.setTtsVoice(ttsEngine.DEFAULT_TTS_VOICE, { explicit: false });
             return interaction.reply({
               content: `🎙️ **Server VC Voice Reset to Default:** \`${cfg.label}\``,
               flags: MessageFlags.Ephemeral,
             });
           }
-          const cfg = queue.setTtsVoice(preset);
+          const cfg = queue.setTtsVoice(preset, { explicit: true });
           const vInfo = ttsEngine.getVoiceDisplayInfo(cfg.key);
           return interaction.reply({
             content: `🎙️ **Server VC Voice updated:** \`${cfg.label}\`\n` + (vInfo.isDual ? `• ${vInfo.summaryLine}\n` : '') + `-# ${cfg.desc}`,
@@ -1020,12 +1021,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
           if (!cleaned) {
             return interaction.reply({ content: '⚠️ Invalid ya blocked text — kuch clean bolne ke liye likho.', flags: MessageFlags.Ephemeral });
           }
-          const myPref = ttsEngine.getUserTtsVoicePref(interaction.user.id);
+          const myPref = ttsEngine.resolveEffectiveTtsPref(interaction.user.id, queue.ttsVoice);
           const enqueueRes = queue.enqueueTtsSpeech(cleaned, {
             label: 'Direct Speech',
             force: true,
-            voiceKey: myPref?.voiceKey || queue.ttsVoice,
-            lang: myPref?.lang === 'auto' ? null : myPref?.lang || null,
+            voiceKey: myPref.voiceKey,
+            lang: myPref.lang === 'auto' ? null : myPref.lang,
           });
           const preview = cleaned.length > 1750 ? `${cleaned.slice(0, 1746)}...` : cleaned;
           const partBadge = enqueueRes?.segmentsCount > 1 ? ` (\`${enqueueRes.segmentsCount} voice parts\`)` : '';
@@ -1044,7 +1045,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             userMemory.touchUserInteraction(interaction.user, interaction.channelId);
 
             const speakerLabel = ttsEngine.resolveTtsSpeakerName(member || interaction.user);
-            const myPref = ttsEngine.getUserTtsVoicePref(interaction.user.id);
+            const myPref = ttsEngine.resolveEffectiveTtsPref(interaction.user.id, queue.ttsVoice);
             const mentionIds = [...question.matchAll(/<@!?(\d+)>/g)].map(m => m[1]);
             const rosterCtx = buildRosterAndServerContext(question, mentionIds);
             const targetIds = [...new Set([...mentionIds, ...(rosterCtx.matchedIds || [])])];
