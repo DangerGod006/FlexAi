@@ -9,7 +9,24 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const cache = new Map();
 const inflight = new Map();
 const directStreamUrlCache = new Map();
+const saavnTrackCache = new Map();
 const MAX_PLAYLIST_TRACKS = 75;
+let ytBotBlockedUntil = 0;
+
+function isYtBotBlocked() {
+  return Date.now() < ytBotBlockedUntil;
+}
+
+function markYtBotBlocked(errText = '') {
+  if (/sign in to confirm|not a bot|login_required|cookies-from-browser/i.test(String(errText || ''))) {
+    ytBotBlockedUntil = Date.now() + 15 * 60 * 1000;
+  }
+}
+
+function resolveCookiesPath() {
+  const candidate = process.env.YTDLP_COOKIES_FILE || path.join(__dirname, 'cookies.txt');
+  return candidate && fs.existsSync(candidate) ? candidate : null;
+}
 
 const RADIO = {
   title: 'Groove Salad · SomaFM live radio',
@@ -74,17 +91,20 @@ function isSafePublicUrl(rawUrl) {
 }
 
 function ytDlpArgs(allowPlaylist = false, playlistLimit = MAX_PLAYLIST_TRACKS) {
-  return [
+  const args = [
     '--ignore-config',
     '--no-warnings',
     '--no-progress',
-    '--socket-timeout', '12',
-    '--retries', '3',
-    '--fragment-retries', '3',
+    '--socket-timeout', '8',
+    '--retries', '1',
+    '--fragment-retries', '2',
     '--js-runtimes', 'node:' + process.execPath,
     allowPlaylist ? '--yes-playlist' : '--no-playlist',
     ...(allowPlaylist ? ['--playlist-end', String(playlistLimit)] : []),
   ];
+  const cookiesPath = resolveCookiesPath();
+  if (cookiesPath) args.push('--cookies', cookiesPath);
+  return args;
 }
 
 function parseHostname(value) {
@@ -167,10 +187,13 @@ function extractYtDlpJson(input, { allowPlaylist = false, playlistLimit = MAX_PL
         finish(Error('Playlist response too large.'));
       }
     });
-    p.stderr.on('data', b => { err = clean(err + b); });
+    p.stderr.on('data', b => { err = clean(err + b); markYtBotBlocked(err); });
     p.on('error', () => finish(Error('Music extractor is unavailable.')));
     p.on('close', code => {
-      if (code !== 0) return finish(Error('Music source could not be reached. ' + err));
+      if (code !== 0) {
+        markYtBotBlocked(err);
+        return finish(Error('Music source could not be reached. ' + err));
+      }
       try {
         finish(null, JSON.parse(out));
       } catch {
@@ -435,11 +458,221 @@ async function resolveGenericWebMusic(url) {
   };
 }
 
+async function searchJioSaavn(query, limit = 6) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const u = `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&cc=in&includeMetaTags=1&n=${Math.min(10, Math.max(1, limit))}&p=1&q=${encodeURIComponent(q)}`;
+  const res = await fetchTextSafe(u, 4500);
+  if (!res.ok) return [];
+  const j = JSON.parse(res.text);
+  const rows = Array.isArray(j?.results) ? j.results : [];
+  const out = [];
+  for (const r of rows) {
+    const enc = r?.encrypted_media_url || r?.more_info?.encrypted_media_url;
+    if (!r?.id || !enc) continue;
+    const title = decodeHtmlEntities(r.song || r.title || '');
+    const artist = decodeHtmlEntities(
+      r.primary_artists ||
+      r?.more_info?.artistMap?.primary_artists?.map(a => a.name).join(', ') ||
+      r.singers ||
+      'JioSaavn'
+    );
+    if (!title || isBlockedMusicContent(title, artist, r.perma_url)) continue;
+    const durSec = Number(r.duration || r?.more_info?.duration || 0) || 0;
+    const thumb = typeof r.image === 'string' ? r.image.replace('150x150', '500x500') : null;
+    const item = {
+      id: String(r.id),
+      title: artist && !title.toLowerCase().includes(artist.split(',')[0].trim().toLowerCase()) ? `${title} — ${artist}` : title,
+      rawTitle: title,
+      artist,
+      duration: stamp(durSec),
+      durationSec: durSec,
+      thumbnail: thumb,
+      url: (typeof r.perma_url === 'string' && isSafePublicUrl(r.perma_url)) ? r.perma_url : `https://www.jiosaavn.com/song/${r.id}`,
+      encUrl: enc,
+      source: 'jiosaavn',
+      saavnId: String(r.id),
+      streamQuery: `${title} ${artist}`.trim(),
+      value: `saavn:${r.id}`,
+    };
+    if (saavnTrackCache.size > 300) saavnTrackCache.clear();
+    saavnTrackCache.set(item.saavnId, item);
+    out.push(item);
+  }
+  return out;
+}
+
+async function resolveSaavnStreamUrl(encUrl) {
+  if (!encUrl) return null;
+  const cached = getCachedDirectUrl(`saavn_enc:${encUrl}`);
+  if (cached) return cached;
+  const authApi = `https://www.jiosaavn.com/api.php?__call=song.generateAuthToken&url=${encodeURIComponent(encUrl)}&bitrate=320&api_format=json&_format=json&ctx=web6dot0`;
+  const res = await fetchTextSafe(authApi, 5000);
+  if (!res.ok) return null;
+  const data = JSON.parse(res.text);
+  const rawAuth = String(data?.auth_url || '').trim();
+  if (!rawAuth) return null;
+  const direct = rawAuth.split('?')[0].replace('web.saavncdn.com', 'aac.saavncdn.com').replace(/^http:/i, 'https:');
+  if (!isSafePublicUrl(direct)) return null;
+  const check = await fetch(direct, { method: 'GET', headers: { Range: 'bytes=0-255', 'User-Agent': UA }, signal: AbortSignal.timeout(4500) }).catch(() => null);
+  const ct = String(check?.headers?.get('content-type') || '').toLowerCase();
+  if (check && (check.status === 200 || check.status === 206) && !ct.includes('text/html')) {
+    setCachedDirectUrl(`saavn_enc:${encUrl}`, direct);
+    return direct;
+  }
+  return null;
+}
+
+async function resolveJioSaavnById(saavnId) {
+  const id = String(saavnId || '').trim();
+  if (!id) return null;
+  const cached = saavnTrackCache.get(id);
+  if (cached) {
+    const streamUrl = await resolveSaavnStreamUrl(cached.encUrl).catch(() => null);
+    if (streamUrl) return { ...cached, streamUrl };
+  }
+  const u = `https://www.jiosaavn.com/api.php?__call=song.getDetails&_format=json&_marker=0&cc=in&pids=${encodeURIComponent(id)}`;
+  const res = await fetchTextSafe(u, 5000);
+  if (!res.ok) return null;
+  const j = JSON.parse(res.text);
+  const r = j?.songs?.[0] || j?.[id];
+  const enc = r?.encrypted_media_url || r?.more_info?.encrypted_media_url;
+  if (!r || !enc) return null;
+  const title = decodeHtmlEntities(r.song || r.title || 'Track');
+  const artist = decodeHtmlEntities(r.primary_artists || r.singers || 'JioSaavn');
+  if (isBlockedMusicContent(title, artist, r.perma_url)) throw Error(BLOCKED_SONG_MSG);
+  const streamUrl = await resolveSaavnStreamUrl(enc);
+  if (!streamUrl) return null;
+  const durSec = Number(r.duration || 0) || 0;
+  return {
+    title: artist && !title.toLowerCase().includes(artist.split(',')[0].trim().toLowerCase()) ? `${title} — ${artist}` : title,
+    rawTitle: title,
+    artist,
+    url: (typeof r.perma_url === 'string' && isSafePublicUrl(r.perma_url)) ? r.perma_url : `https://www.jiosaavn.com/song/${id}`,
+    duration: stamp(durSec),
+    durationSec: durSec,
+    thumbnail: typeof r.image === 'string' ? r.image.replace('150x150', '500x500') : null,
+    source: 'jiosaavn',
+    saavnId: id,
+    encUrl: enc,
+    streamUrl,
+    streamQuery: `${title} ${artist}`.trim(),
+  };
+}
+
+async function searchDeezerFast(query, limit = 6) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const res = await fetchTextSafe(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=${Math.min(10, Math.max(1, limit))}`, 3500);
+  if (!res.ok) return [];
+  const j = JSON.parse(res.text);
+  const rows = Array.isArray(j?.data) ? j.data : [];
+  return rows
+    .filter(r => r?.title && r?.link && !isBlockedMusicContent(r.title, r.artist?.name, r.link))
+    .map(r => {
+      const title = String(r.title || '').trim();
+      const artist = String(r.artist?.name || '').trim();
+      return {
+        title: artist ? `${title} — ${artist}` : title,
+        rawTitle: title,
+        artist,
+        duration: stamp(r.duration || 0),
+        durationSec: Number(r.duration || 0) || 0,
+        thumbnail: r.album?.cover_medium || null,
+        url: r.link,
+        source: 'deezer',
+        value: r.link && r.link.length <= 100 ? r.link : `${title} ${artist}`.slice(0, 100),
+      };
+    });
+}
+
+function isReasonableTrackMatch(query, candidateTitle = '', candidateArtist = '') {
+  const stop = new Set(['song', 'songs', 'official', 'audio', 'video', 'lyric', 'lyrics', 'music', 'full', 'hd', '4k', 'by', 'ft', 'feat', 'the', 'and', 'of', 'in', 'a']);
+  const tokens = String(query || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(t => t.length >= 2 && !stop.has(t));
+  if (!tokens.length) return true;
+  const hay = `${candidateTitle} ${candidateArtist}`.toLowerCase().replace(/[^a-z0-9\s]/g, ' ');
+  const hits = tokens.filter(t => hay.includes(t)).length;
+  return hits >= Math.min(2, tokens.length) || (tokens.length === 1 && hits === 1) || (tokens.length >= 3 && hits / tokens.length >= 0.45);
+}
+
+function isStudioRemixOrNiche(query) {
+  return /\b(?:slowed|reverb|lofi|lo-fi|nightcore|phonk|mashup|remix|bgm|ost|8d|sped\s*up|amv|bass\s*boosted|karaoke|instrumental|cover|podcast|interview|episode)\b/i.test(String(query || ''));
+}
+
+async function resolveJioSaavnPlayableForQuery(query) {
+  const rows = await searchJioSaavn(query, 5).catch(() => []);
+  let tries = 0;
+  for (const item of rows) {
+    if (!isReasonableTrackMatch(query, item.rawTitle || item.title, item.artist)) continue;
+    const streamUrl = await resolveSaavnStreamUrl(item.encUrl).catch(() => null);
+    if (streamUrl) return { ...item, streamUrl };
+    if (++tries >= 2) break;
+  }
+  return null;
+}
+
+async function searchSoundCloudFullTracks(query, limit = 5) {
+  const data = await extractYtDlpJson(`scsearch${limit}:${query}`).catch(() => null);
+  const entries = (Array.isArray(data?.entries) ? data.entries : [data]).filter(Boolean);
+  return entries
+    .filter(x => {
+      const url = x.webpage_url || x.url || '';
+      const dur = Number(x.duration || 0);
+      return url && !/\/preview\//i.test(url) && (dur === 0 || dur >= 45) && !isBlockedMusicContent(x.title, x.uploader, url);
+    })
+    .map(x => ({
+      title: x.title || 'SoundCloud Track',
+      url: x.webpage_url || x.url,
+      artist: x.uploader || x.channel || 'SoundCloud',
+      duration: stamp(x.duration),
+      durationSec: Number(x.duration || 0) || 0,
+      thumbnail: x.thumbnail || x.thumbnails?.at(-1)?.url || null,
+      source: 'soundcloud',
+    }));
+}
+
+async function fastSuggest(query) {
+  const cleanQ = String(query || '').trim().slice(0, 120);
+  if (!cleanQ || cleanQ.length < 2) return [];
+  if (isBlockedMusicContent(cleanQ)) return [];
+
+  const [saavnRes, deezerRes] = await Promise.allSettled([
+    searchJioSaavn(cleanQ, 6),
+    searchDeezerFast(cleanQ, 6),
+  ]);
+  const saavnItems = saavnRes.status === 'fulfilled' ? saavnRes.value : [];
+  const deezerItems = deezerRes.status === 'fulfilled' ? deezerRes.value : [];
+
+  const seen = new Set();
+  const merged = [];
+  const maxLen = Math.max(saavnItems.length, deezerItems.length);
+  for (let i = 0; i < maxLen && merged.length < 10; i++) {
+    for (const src of [saavnItems[i], deezerItems[i]]) {
+      if (!src) continue;
+      const dedupeKey = `${(src.rawTitle || src.title).toLowerCase().slice(0, 28)}::${(src.artist || '').toLowerCase().split(',')[0].trim()}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      let label = `${src.rawTitle || src.title}${src.artist ? ` – ${src.artist}` : ''} [${src.duration || 'Audio'}]`;
+      if (label.length > 100) label = label.slice(0, 97) + '...';
+      merged.push({
+        name: label,
+        value: String(src.value || src.url || `${src.rawTitle} ${src.artist}`).slice(0, 100),
+      });
+      if (merged.length >= 10) break;
+    }
+  }
+  return merged;
+}
+
 async function search(query) {
   query = String(query || '').trim().slice(0, 300);
   if (!query) return { videos: [] };
   if (isBlockedMusicContent(query)) throw Error(BLOCKED_SONG_MSG);
-  if (/^https?:/i.test(query)) {
+  if (/^https?:/i.test(query) || /^saavn:/i.test(query)) {
     const resolved = await resolveMany(query);
     return {
       videos: resolved.tracks.map(t => ({
@@ -468,24 +701,61 @@ async function search(query) {
   if (inflight.has(key)) return inflight.get(key);
 
   const task = (async () => {
-    let data = await extractYtDlpJson(searchPrefix + searchTerm).catch(() => null);
-    if ((!data || !data.entries?.length) && searchPrefix === 'ytsearch5:') {
-      data = await extractYtDlpJson('scsearch5:' + searchTerm).catch(() => null);
+    let rawVideos = [];
+    if (searchPrefix === 'ytsearch5:' && !isStudioRemixOrNiche(searchTerm)) {
+      const saavnHits = await searchJioSaavn(searchTerm, 5).catch(() => []);
+      if (saavnHits.length && isReasonableTrackMatch(searchTerm, saavnHits[0].rawTitle || saavnHits[0].title, saavnHits[0].artist)) {
+        rawVideos = saavnHits.map(s => ({
+          title: s.title,
+          url: s.url,
+          author: { name: s.artist },
+          timestamp: s.duration,
+          duration: s.durationSec,
+          thumbnail: s.thumbnail,
+        }));
+      }
     }
-    const entries = (data?.entries || [data]).filter(x => x && (x.id || x.url || x.webpage_url));
-    const rawVideos = entries.map(x => ({
-      title: x.title || 'Music track',
-      url: x.webpage_url || x.url || (x.id ? `https://www.youtube.com/watch?v=${x.id}` : ''),
-      author: { name: x.uploader || x.channel || 'Music' },
-      timestamp: stamp(x.duration),
-      duration: x.duration || 0,
-      thumbnail: x.thumbnail || x.thumbnails?.at(-1)?.url || null,
-    })).filter(v => v.url);
+
+    if (!rawVideos.length) {
+      let entries = [];
+      if (searchPrefix === 'scsearch5:' || isYtBotBlocked()) {
+        const scHits = await searchSoundCloudFullTracks(searchTerm, 5);
+        rawVideos = scHits.map(s => ({
+          title: s.title,
+          url: s.url,
+          author: { name: s.artist },
+          timestamp: s.duration,
+          duration: s.durationSec,
+          thumbnail: s.thumbnail,
+        }));
+      } else {
+        const data = await extractYtDlpJson(searchPrefix + searchTerm).catch(() => null);
+        entries = (data?.entries || [data]).filter(x => x && (x.id || x.url || x.webpage_url));
+        rawVideos = entries.map(x => ({
+          title: x.title || 'Music track',
+          url: x.webpage_url || x.url || (x.id ? `https://www.youtube.com/watch?v=${x.id}` : ''),
+          author: { name: x.uploader || x.channel || 'Music' },
+          timestamp: stamp(x.duration),
+          duration: x.duration || 0,
+          thumbnail: x.thumbnail || x.thumbnails?.at(-1)?.url || null,
+        })).filter(v => v.url);
+      }
+      if (!rawVideos.length) {
+        const scHits = await searchSoundCloudFullTracks(searchTerm, 5);
+        rawVideos = scHits.map(s => ({
+          title: s.title,
+          url: s.url,
+          author: { name: s.artist },
+          timestamp: s.duration,
+          duration: s.durationSec,
+          thumbnail: s.thumbnail,
+        }));
+      }
+    }
+
     const cleanVideos = rawVideos.filter(v => !isBlockedMusicContent(v.title, v.author?.name, v.url));
     if (rawVideos.length && !cleanVideos.length) throw Error(BLOCKED_SONG_MSG);
-    const videos = cleanVideos;
-
-    const value = { videos };
+    const value = { videos: cleanVideos };
     cache.set(key, { value, expires: Date.now() + 900000 });
     if (cache.size > 200) cache.delete(cache.keys().next().value);
     return value;
@@ -517,6 +787,11 @@ async function resolveMany(query) {
 async function _resolveManyUnsafe(query) {
   if (/^(?:radio|lofi|24\/7)$/i.test(query)) {
     return { platform: 'Radio', playlistTitle: null, tracks: [{ ...RADIO }] };
+  }
+  const saavnTok = query.match(/^saavn:([a-zA-Z0-9_-]+)$/i);
+  if (saavnTok) {
+    const tr = await resolveJioSaavnById(saavnTok[1]);
+    if (tr) return { platform: 'JioSaavn', playlistTitle: null, tracks: [tr] };
   }
   const own = local(query);
   if (own) return { platform: 'Local Library', playlistTitle: null, tracks: [own] };
@@ -560,7 +835,34 @@ async function _resolveManyUnsafe(query) {
 
     if (isYtDlpSupportedSite(query)) {
       const wantPlaylist = isYoutubePlaylistUrl(query) || (!ytUrl(query) && /\/(?:sets|album|playlist)/i.test(u.pathname));
-      const data = await extractYtDlpJson(query, { allowPlaylist: wantPlaylist, playlistLimit: MAX_PLAYLIST_TRACKS });
+      let data = null;
+      try {
+        data = await extractYtDlpJson(query, { allowPlaylist: wantPlaylist, playlistLimit: MAX_PLAYLIST_TRACKS });
+      } catch (ytErr) {
+        markYtBotBlocked(ytErr?.message);
+        if (ytUrl(query) && !wantPlaylist) {
+          const oeRes = await fetchTextSafe(`https://www.youtube.com/oembed?url=${encodeURIComponent(query)}&format=json`, 5000).catch(() => null);
+          if (oeRes?.ok) {
+            const oe = JSON.parse(oeRes.text);
+            if (oe?.title) {
+              return {
+                platform: 'YouTube',
+                playlistTitle: null,
+                tracks: [{
+                  title: oe.title,
+                  url: query,
+                  artist: oe.author_name || 'YouTube',
+                  duration: 'Audio',
+                  thumbnail: oe.thumbnail_url || null,
+                  source: 'youtube',
+                  streamQuery: `${oe.title} ${oe.author_name || ''}`.trim(),
+                }],
+              };
+            }
+          }
+        }
+        throw ytErr;
+      }
       const entries = (Array.isArray(data?.entries) && data.entries.length) ? data.entries : [data];
       const tracks = entries
         .filter(x => x && (x.webpage_url || x.url || x.id))
@@ -594,10 +896,34 @@ async function _resolveManyUnsafe(query) {
     return await resolveGenericWebMusic(query);
   }
 
-  // 4. Plain text search (YouTube default with SoundCloud fallback)
+  // 4. Smart Plain Text Search (Fast JioSaavn 320kbps -> SoundCloud Full / YouTube)
+  const forceSc = /^(?:sc|soundcloud)\s*[:\-]\s*/i.test(query);
+  const forceYt = /^(?:yt|youtube|ytm)\s*[:\-]\s*/i.test(query);
+  const cleanSearch = query.replace(/^(?:sc|soundcloud|yt|youtube|ytm)\s*[:\-]\s*/i, '').trim();
+
+  if (!forceSc && !forceYt && !isStudioRemixOrNiche(cleanSearch)) {
+    const saavnTrack = await resolveJioSaavnPlayableForQuery(cleanSearch).catch(() => null);
+    if (saavnTrack) {
+      return { platform: 'JioSaavn', playlistTitle: null, tracks: [saavnTrack] };
+    }
+  }
+
+  if (forceSc || isYtBotBlocked()) {
+    const scList = await searchSoundCloudFullTracks(cleanSearch, 5);
+    if (scList.length) {
+      return { platform: 'SoundCloud', playlistTitle: null, tracks: [scList[0]] };
+    }
+  }
+
   const result = await search(query);
   const top = result.videos[0];
-  if (!top) throw Error('Koi matching song nahi mila — thoda aur specific name try karo!');
+  if (!top) {
+    const scList = await searchSoundCloudFullTracks(cleanSearch, 5);
+    if (scList.length) {
+      return { platform: 'SoundCloud', playlistTitle: null, tracks: [scList[0]] };
+    }
+    throw Error('Koi matching song nahi mila — thoda aur specific name try karo!');
+  }
   const plat = detectPlatformLabel(top.url).toLowerCase().replace(/\s+/g, '');
   return {
     platform: detectPlatformLabel(top.url),
@@ -662,7 +988,7 @@ function fetchDirectAudioUrl(targetInput) {
   return new Promise((resolve, reject) => {
     const p = spawn(
       resolveYtDlpPath(),
-      [...ytDlpArgs(false), '-f', 'bestaudio', '-g', targetInput],
+      [...ytDlpArgs(false), '-f', 'ba*/bestaudio/best', '-g', targetInput],
       { detached: process.platform !== 'win32', env: getYtDlpEnv(), stdio: ['ignore', 'pipe', 'pipe'] }
     );
     let out = '', err = '', settled = false;
@@ -674,7 +1000,7 @@ function fetchDirectAudioUrl(targetInput) {
     };
     const timer = setTimeout(() => { stopChild(p); done(Error('URL resolve timeout')); }, 15000);
     p.stdout.on('data', d => { out += d; });
-    p.stderr.on('data', d => { err += d; });
+    p.stderr.on('data', d => { err += d; markYtBotBlocked(err); });
     p.on('error', e => done(e));
     p.on('close', code => {
       const urls = out.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -682,6 +1008,7 @@ function fetchDirectAudioUrl(targetInput) {
         setCachedDirectUrl(targetInput, urls[0]);
         done(null, urls[0]);
       } else {
+        markYtBotBlocked(err);
         done(Error(clean(err) || `Could not resolve direct audio URL (code ${code})`));
       }
     });
@@ -701,6 +1028,8 @@ function open(track) {
   let radioAbort = null;
   let radioReader = null;
   let fellBackToPipe = false;
+  let fallbackAttempted = false;
+  let totalPushedBytes = 0;
   const output = new PassThrough({ highWaterMark: 262144 });
   let stopped = false, error = '';
 
@@ -740,6 +1069,7 @@ function open(track) {
     child.stdout.on('data', chunk => {
       if (stopped || ff !== child) return;
       pushedBytes += chunk.length;
+      totalPushedBytes += chunk.length;
       if (!output.write(chunk)) {
         child.stdout.pause();
         output.once('drain', () => { try { child.stdout.resume(); } catch {} });
@@ -772,6 +1102,56 @@ function open(track) {
     });
   };
 
+  const tryAlternativeSource = async (reasonErr) => {
+    if (stopped || fallbackAttempted || totalPushedBytes >= 4096) {
+      fail(reasonErr || error || 'Audio source failed.');
+      return;
+    }
+    fallbackAttempted = true;
+    markYtBotBlocked(reasonErr || error);
+    stopChild(download);
+    download = null;
+    stopChild(ff);
+    ff = null;
+
+    const cleanQ = String(track.streamQuery || `${track.rawTitle || track.title || ''} ${track.artist || ''}`)
+      .replace(/\s*[—–|-]\s*/g, ' ')
+      .replace(/\bofficial\s*(?:audio|video|music\s*video)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (cleanQ && track.source !== 'jiosaavn' && !isStudioRemixOrNiche(cleanQ)) {
+      const saavn = await resolveJioSaavnPlayableForQuery(cleanQ).catch(() => null);
+      if (!stopped && saavn?.streamUrl) {
+        console.log('[MUSIC FAILOVER -> JIOSAAVN]', saavn.title);
+        launchFfmpeg(saavn.streamUrl, { isHttpInput: true, hasPipeInput: false });
+        return;
+      }
+    }
+
+    if (cleanQ && track.source !== 'soundcloud') {
+      const scList = await searchSoundCloudFullTracks(cleanQ, 4).catch(() => []);
+      if (!stopped && scList.length) {
+        console.log('[MUSIC FAILOVER -> SOUNDCLOUD]', scList[0].title);
+        const rateCap = seekSec > 0 ? '1500K' : '512K';
+        download = spawn(resolveYtDlpPath(), [...ytDlpArgs(false), '--limit-rate', rateCap, '--buffer-size', '16K', '-f', 'ba*/bestaudio/best', '-o', '-', scList[0].url], {
+          detached: process.platform !== 'win32',
+          env: getYtDlpEnv(),
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        launchFfmpeg('pipe:0', { isHttpInput: false, hasPipeInput: true });
+        download.stderr.on('data', b => { error = clean(error + b); });
+        download.on('error', err => fail('SoundCloud fallback error: ' + err.message));
+        download.on('close', code => { if (code && !stopped && totalPushedBytes < 4096) fail('SoundCloud fallback failed: ' + error); });
+        download.stdout.pipe(ff.stdin);
+        ff.stdin.on('error', () => {});
+        return;
+      }
+    }
+
+    fail(reasonErr || error || 'No playable fallback found.');
+  };
+
   if (track.source === 'local') {
     const root = fs.realpathSync(path.join(__dirname, 'music'));
     const file = fs.realpathSync(path.join(root, path.basename(track.file)));
@@ -794,6 +1174,19 @@ function open(track) {
       .catch(err => {
         if (!stopped && err?.name !== 'AbortError') fail('Radio unreachable: ' + (err?.message || err));
       });
+  } else if (track.source === 'jiosaavn') {
+    const openSaavn = async () => {
+      let directUrl = track.streamUrl && getCachedDirectUrl(`saavn_enc:${track.encUrl}`) ? track.streamUrl : null;
+      if (!directUrl && track.encUrl) directUrl = await resolveSaavnStreamUrl(track.encUrl).catch(() => null);
+      if (!directUrl && track.streamUrl) directUrl = track.streamUrl;
+      if (!directUrl && track.saavnId) {
+        const refreshed = await resolveJioSaavnById(track.saavnId).catch(() => null);
+        directUrl = refreshed?.streamUrl || null;
+      }
+      if (!directUrl) throw Error('JioSaavn stream unavailable');
+      launchFfmpeg(directUrl, { isHttpInput: true, hasPipeInput: false, onZeroByteFallback: () => tryAlternativeSource('JioSaavn returned zero bytes') });
+    };
+    openSaavn().catch(e => tryAlternativeSource(e.message));
   } else {
     const targetInput = getTrackTargetInput(track);
     if (!targetInput) throw Error('Unsupported music source.');
@@ -801,24 +1194,64 @@ function open(track) {
     const startPipeYtdlp = () => {
       if (stopped || fellBackToPipe) return;
       fellBackToPipe = true;
+
+      if (isYtBotBlocked() && (ytUrl(targetInput) || /^ytsearch/i.test(targetInput))) {
+        tryAlternativeSource('YouTube temporarily rate-limited; switching immediately');
+        return;
+      }
+
       const rateCap = seekSec > 0 ? '1500K' : '512K';
-      download = spawn(resolveYtDlpPath(), [...ytDlpArgs(false), '--limit-rate', rateCap, '--buffer-size', '16K', '-f', 'bestaudio', '-o', '-', targetInput], {
+      download = spawn(resolveYtDlpPath(), [...ytDlpArgs(false), '--limit-rate', rateCap, '--buffer-size', '16K', '-f', 'ba*/bestaudio/best', '-o', '-', targetInput], {
         detached: process.platform !== 'win32',
         env: getYtDlpEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      launchFfmpeg('pipe:0', { isHttpInput: false, hasPipeInput: true });
-      download.stderr.on('data', b => { error = clean(error + b); });
-      download.on('error', err => fail('Music extractor error (' + (err?.code || 'ERR') + '): ' + (err?.message || 'unavailable')));
-      download.on('close', code => { if (code && !stopped) fail('Music source failed: ' + error); });
+      let failedInZeroBytes = false;
+      launchFfmpeg('pipe:0', {
+        isHttpInput: false,
+        hasPipeInput: true,
+        onZeroByteFallback: () => {
+          if (!failedInZeroBytes) {
+            failedInZeroBytes = true;
+            tryAlternativeSource(error || 'Zero audio bytes from primary extractor');
+          }
+        },
+      });
+      download.stderr.on('data', b => {
+        error = clean(error + b);
+        markYtBotBlocked(error);
+        if (!failedInZeroBytes && totalPushedBytes < 4096 && isYtBotBlocked()) {
+          failedInZeroBytes = true;
+          tryAlternativeSource(error || 'YouTube bot check triggered instant failover');
+        }
+      });
+      download.on('error', err => {
+        if (!failedInZeroBytes && totalPushedBytes < 4096) {
+          failedInZeroBytes = true;
+          tryAlternativeSource('Extractor spawn error: ' + err.message);
+        } else {
+          fail('Music extractor error (' + (err?.code || 'ERR') + '): ' + (err?.message || 'unavailable'));
+        }
+      });
+      download.on('close', code => {
+        if (code && !stopped) {
+          if (!failedInZeroBytes && totalPushedBytes < 4096) {
+            failedInZeroBytes = true;
+            tryAlternativeSource(error || `Extractor exited with code ${code}`);
+          } else {
+            fail('Music source failed: ' + error);
+          }
+        }
+      });
       download.stdout.pipe(ff.stdin);
       ff.stdin.on('error', () => {});
     };
 
     const cachedUrl = getCachedDirectUrl(targetInput);
+    const skipYtSeekDirect = isYtBotBlocked() && (ytUrl(targetInput) || /^ytsearch/i.test(targetInput));
     if (cachedUrl) {
       launchFfmpeg(cachedUrl, { isHttpInput: true, hasPipeInput: false, cacheKey: targetInput, onZeroByteFallback: startPipeYtdlp });
-    } else if (seekSec > 0) {
+    } else if (seekSec > 0 && !skipYtSeekDirect) {
       fetchDirectAudioUrl(targetInput)
         .then(directUrl => {
           if (!stopped) {
@@ -837,4 +1270,4 @@ function open(track) {
   return { stream: output, close };
 }
 
-module.exports = { search, resolve, resolveMany, open, warmTrackUrl, RADIO, ytUrl, detectPlatformLabel, isBlockedMusicContent, BLOCKED_SONG_MSG };
+module.exports = { search, fastSuggest, resolve, resolveMany, open, warmTrackUrl, RADIO, ytUrl, detectPlatformLabel, isBlockedMusicContent, BLOCKED_SONG_MSG };

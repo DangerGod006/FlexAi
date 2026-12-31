@@ -282,6 +282,10 @@ class GuildQueue {
     this.lastPlaybackDuration = 0;
     this.stagnantCount = 0;
     this.bufferingCount = 0;
+    this.zeroDurationTicks = 0;
+    this.startingSince = 0;
+    this.ttsSpeakingStartedAt = 0;
+    this._selfReconnectingUntil = 0;
     this.trackStartTime = 0;
     this.isTransitioning = false;
     this.pausedAt = null;
@@ -318,8 +322,16 @@ class GuildQueue {
       const botId = this.guild.client?.user?.id;
       if (botId && newState?.member?.id === botId) {
         if (!newState.channelId && this.is247 && !this.closed) {
+          if (this.reconnecting || Date.now() < (this._selfReconnectingUntil || 0)) {
+            return;
+          }
           console.log('[24/7 MUSIC] Bot removed from VC, reconnecting cleanly...');
-          setTimeout(() => this.reconnectVoice().catch(() => {}), 1200);
+          setTimeout(() => {
+            if (this.closed || this.reconnecting) return;
+            const currentBotVc = this.guild.members.me?.voice?.channelId;
+            if (currentBotVc) return;
+            this.reconnectVoice().catch(err => console.warn('[VOICE RECONNECT ERR]:', err?.message || err));
+          }, 1200);
           return;
         }
         if (newState.channelId && newState.channelId !== this.voiceChannel?.id) {
@@ -328,6 +340,16 @@ class GuildQueue {
             this.voiceChannel = movedCh;
             saveGuildMusicState(this.guild.id, { voiceChannelId: movedCh.id });
             console.log(`[24/7 MUSIC] Tracked VC move -> ${movedCh.name} (${movedCh.id})`);
+            if (!this.closed && !this.isPaused && !this.isSpeakingTts && !this.networkIdle) {
+              setTimeout(() => {
+                if (this.closed || this.isStarting || this.isSpeakingTts || this.isPaused) return;
+                this.connection?.subscribe(this.player);
+                if (!this.currentTrack || this.player.state.status === AudioPlayerStatus.Idle) {
+                  this.retryAt = 0;
+                  this.handleTrackEnd().catch(() => {});
+                }
+              }, 800);
+            }
           }
         }
       }
@@ -409,7 +431,14 @@ class GuildQueue {
   async reconnectVoice() {
     if (this.closed) return;
     if (this.reconnecting) return this.reconnecting;
+    this._selfReconnectingUntil = Date.now() + 6500;
     this.reconnecting = (async () => {
+      const hadActiveTrack = Boolean(this.currentTrack && !this.isPaused && !this.isSpeakingTts && !this.networkIdle);
+      const savedTrack = hadActiveTrack ? { ...this.currentTrack } : null;
+      const savedElapsed = hadActiveTrack && savedTrack?.source !== 'radio' && savedTrack?.source !== 'stream'
+        ? this.getCurrentTrackElapsedSec()
+        : 0;
+
       const old = this.connection;
       if (old) {
         old.removeAllListeners();
@@ -424,6 +453,25 @@ class GuildQueue {
       this.attachConnectionListeners();
       this.connection.subscribe(this.player);
       await entersState(this.connection, VoiceConnectionStatus.Ready, 20000);
+      await new Promise(r => setTimeout(r, 350));
+      if (this.closed) return;
+
+      this.failureCount = 0;
+      this.retryAt = 0;
+      this.voiceNotReadySince = 0;
+      this.connection.subscribe(this.player);
+
+      if (!this.isPaused && !this.isSpeakingTts && !this.networkIdle) {
+        if (savedTrack && !this.isStarting) {
+          this.playTrack({ ...savedTrack, seekSec: savedElapsed }).catch(err => {
+            console.warn('[VOICE RESUME TRACK ERR]:', err?.message || err);
+            this.handleTrackEnd().catch(() => {});
+          });
+        } else if ((!this.currentTrack || this.player.state.status === AudioPlayerStatus.Idle) && (this.autoplay || this.songs.length > 0)) {
+          this.isStarting = false;
+          this.handleTrackEnd().catch(() => {});
+        }
+      }
     })();
     try {
       return await this.reconnecting;
@@ -581,6 +629,19 @@ class GuildQueue {
         }
         return;
       }
+      if (this.isStarting && this.startingSince && Date.now() - this.startingSince > 45000) {
+        console.warn('[24/7 MUSIC] Track startup hung >45s; resetting player state...');
+        this.isStarting = false;
+        this.startingSince = 0;
+        this._intentionalStop = false;
+        try { this.player.stop(true); } catch { try { this.player.stop(); } catch {} }
+      }
+      if (this.isSpeakingTts && this.ttsSpeakingStartedAt && Date.now() - this.ttsSpeakingStartedAt > 65000 && !this.ttsPlayerPlaying && !this.ttsQueue.length && this.player.state.status === AudioPlayerStatus.Idle) {
+        console.warn('[TTS WATCHDOG] Clearing stale TTS session lock and resuming music...');
+        this.isSpeakingTts = false;
+        this.ttsSpeakingStartedAt = 0;
+        this.ttsPausedSnapshot = null;
+      }
       if (this.isStarting || this.radioPromise || this.isSpeakingTts || Date.now() < this.retryAt) return;
       if (this.isPaused) {
         if (this.autoplay && this.pausedAt && Date.now() - this.pausedAt > 3 * 60 * 1000) {
@@ -607,6 +668,9 @@ class GuildQueue {
         return;
       }
       this.voiceNotReadySince = 0;
+      if (!this.connection.state.subscription) {
+        this.connection.subscribe(this.player);
+      }
 
       const status = this.player.state.status;
       if (status === AudioPlayerStatus.Idle) {
@@ -647,6 +711,19 @@ class GuildQueue {
         if (currentDuration >= 4000) {
           this.failureCount = 0;
           this.retryAt = 0;
+          this.zeroDurationTicks = 0;
+        }
+        if (currentDuration === 0) {
+          this.zeroDurationTicks = (this.zeroDurationTicks || 0) + 1;
+          if (this.zeroDurationTicks >= 4) {
+            console.warn('[24/7 MUSIC] Zero audio frames delivered for 20s; advancing to fresh track...');
+            this.zeroDurationTicks = 0;
+            this.trackFailed = true;
+            this.player.stop(true);
+            return;
+          }
+        } else {
+          this.zeroDurationTicks = 0;
         }
         if (currentDuration > 0 && currentDuration === this.lastPlaybackDuration) {
           this.stagnantCount = (this.stagnantCount || 0) + 1;
@@ -735,8 +812,9 @@ class GuildQueue {
       this.preparedRadio = null;
       let track = prepared?.track;
       if (!track) {
-        if ((this.failureCount || 0) >= 2) {
+        if ((this.failureCount || 0) >= 4) {
           console.warn('[24/7 MUSIC FALLBACK] Using instant SomaFM live bridge after consecutive extractor failures...');
+          this.failureCount = 0;
           track = { ...sources.RADIO };
         } else {
           try { track = await sources.resolve(getRandomSeed()); }
@@ -783,6 +861,8 @@ class GuildQueue {
       this.ttsQueue = [];
     }
     this.isStarting = true;
+    this.startingSince = Date.now();
+    this.zeroDurationTicks = 0;
     this.trackFailed = false;
     this._intentionalStop = false;
     this.trackOffsetMs = Math.max(0, Math.floor(Number(track?.seekSec) || 0)) * 1000;
@@ -862,7 +942,10 @@ class GuildQueue {
       }
       throw new Error(`${stage}: ${error?.message || error}`);
     } finally {
-      if (operation === this.operation) this.isStarting = false;
+      if (operation === this.operation) {
+        this.isStarting = false;
+        this.startingSince = 0;
+      }
     }
   }
 
@@ -1439,6 +1522,7 @@ class GuildQueue {
   async beginTtsSessionAndSpeak() {
     if (this.closed || this.isSpeakingTts || !this.ttsQueue.length) return;
     this.isSpeakingTts = true;
+    this.ttsSpeakingStartedAt = Date.now();
     const gen = this.ttsGeneration;
 
     const wasActivelyPlaying = !this.isPaused && (
@@ -1521,6 +1605,7 @@ class GuildQueue {
     const snap = this.ttsPausedSnapshot;
     this.ttsPausedSnapshot = null;
     this.isSpeakingTts = false;
+    this.ttsSpeakingStartedAt = 0;
     if (!snap?.shouldResumeMusic || this.isPaused || this.networkIdle) {
       this.sendOrUpdatePlayerMessage();
       return;

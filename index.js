@@ -579,27 +579,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
             return await interaction.respond([{ name: `🎵 Play ${plat} track / playlist directly`, value: query.trim().slice(0, 100) }]);
           }
           const cacheKey = query.trim().toLowerCase();
-          if (searchCache.has(cacheKey)) return await interaction.respond(searchCache.get(cacheKey));
-
-          const res = await Promise.race([
-            musicSources.search(query),
-            new Promise(resolve => setTimeout(() => resolve({ videos: [] }), 1800)),
-          ]);
-          const choices = (res?.videos || []).slice(0, 10).map(v => {
-            const title = (v.title || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
-            const author = (v.author?.name || '').trim();
-            const dur = v.timestamp || '3:30';
-            let label = author ? `${title} – ${author} [${dur}]` : `${title} [${dur}]`;
-            if (label.length > 100) label = label.slice(0, 97) + '...';
-            const value = v.url && v.url.length <= 100 ? v.url : label.slice(0, 100);
-            return { name: label, value };
-          });
-
-          if (choices.length > 0) {
-            if (searchCache.size > 200) searchCache.clear();
-            searchCache.set(cacheKey, choices);
+          const hit = searchCache.get(cacheKey);
+          if (hit && hit.expires > Date.now()) {
+            return await interaction.respond(hit.choices);
           }
-          return await interaction.respond(choices);
+
+          const choices = await Promise.race([
+            musicSources.fastSuggest(query),
+            new Promise(resolve => setTimeout(() => resolve([]), 2200)),
+          ]);
+
+          if (Array.isArray(choices) && choices.length > 0) {
+            if (searchCache.size > 200) searchCache.clear();
+            searchCache.set(cacheKey, { choices, expires: Date.now() + 600000 });
+          }
+          return await interaction.respond(Array.isArray(choices) ? choices : []);
         } catch {
           return await interaction.respond([]).catch(() => {});
         }
