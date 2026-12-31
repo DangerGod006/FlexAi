@@ -28,6 +28,9 @@ const {
   PermissionsBitField,
   MessageFlags,
   ActivityType,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } = require('discord.js');
 const { canControlMusic } = require('./musicPermissions');
 const { ensureMediaBinaries } = require('./mediaBootstrap');
@@ -48,7 +51,8 @@ const { moderateProtectedAbuse } = require('./respectModeration');
 const { hasLeadershipTaunt } = require('./respectRules');
 const { handleAiMessage, recordChannelMessage, callGemini, summarizeCallerPerms, FOUNDER_ID, VAULT_OWNER_ID, ALLOWED_GUILD_ID } = require('./flexAiBrain');
 const { handleMessageReactionAdd } = require('./reactionHandler');
-const AUTHORIZED_EXTERNAL_USERS = new Set([FOUNDER_ID, VAULT_OWNER_ID]);
+const ann = require('./announcementHelper');
+const AUTHORIZED_EXTERNAL_USERS = ann.AUTHORIZED_DM_USERS;
 const GUILD_ONLY_COMMANDS = new Set([
   'play', 'skip', 'pause', 'resume', 'stop', 'queue', 'lyrics', 'shuffle', 'nowplaying', 'volume',
   'lock', 'unlock', 'join', 'leave', 'serverstats', 'leaderboard', 'poll', 'purge', 'mod',
@@ -171,6 +175,7 @@ function buildHelpPayload(category = 'overview', inVaultGuild = true, client = n
       .setTitle(`🛡️ Flex AI • Staff Tools, Moderation & VaultOP Town`)
       .setDescription(
         '• **`/mod timeout|untimeout|warn|warnings|clearwarns|slowmode|lock|unlock|nick`**\n' +
+        '• **`/announce target:<...> [message] [mode] [ping] [image]`** — Craft & publish custom-emoji announcements (DM + Server)!\n' +
         '• **`/purge amount:<1-100> [user] [bots_only]`** • **`/poll question:<...> options:<a | b>`**\n' +
         '• **`/lock` / `/unlock`** — Restrict/allow music controls for everyone.\n' +
         '• **`/mcserver [address]`** — Live status, players & MOTD (defaults to ```as.vaultmc.in```).\n' +
@@ -185,7 +190,7 @@ function buildHelpPayload(category = 'overview', inVaultGuild = true, client = n
         'Use the category buttons below to inspect every feature:\n\n' +
         '• 🤖 **AI & Tools:** Multimodal screenshots/CSV/PDF/voice-note replies, `/ask`, `/analyze`, `/imagine`, `/pic`, `/qr`, `/memory`, `/remind`\n' +
         '• 🎵 **24/7 Music & VC TTS:** True non-stop multi-platform audio, `/lyrics`, `/queue`, romantic Hinglish + English `/tts`\n' +
-        '• 🛡️ **Staff & Town:** `/mod`, `/purge`, `/poll`, `/mcserver` (`as.vaultmc.in`), live `@vaultoplive` YT & IG sync!'
+        '• 🛡️ **Staff & Town:** `/announce` (DM + Server), `/mod`, `/purge`, `/poll`, `/mcserver` (`as.vaultmc.in`), live `@vaultoplive` YT & IG sync!'
       );
   }
   emb.setFooter({ text: 'Flex AI Max • Always Online 24/7' });
@@ -215,6 +220,80 @@ function checkVoiceBusy(guild, targetVoiceChannel) {
     return { isBusy: true, currentChannel: currentVc, listenerCount: humanListeners, sameChannel: false };
   }
   return { isBusy: false, currentChannel: currentVc, sameChannel: false };
+}
+
+async function runAnnouncementPrepare({
+  guild,
+  client: cl,
+  actorUser,
+  actorMember,
+  fallbackCh = null,
+  target = 'both',
+  rawDraft = '',
+  titleHint = '',
+  mode = 'ai_polish',
+  ping = 'spoiler_everyone',
+  preview = true,
+  files = [],
+}) {
+  if (!guild) return { content: "❌ VaultOp's Glacier server unavailable right now." };
+  const channels = ann.resolveTargetChannels(guild, target, fallbackCh);
+  if (!channels.length) {
+    return { content: '❌ Target channel nahi mila! Server channels check karo (`both`, `announcements`, `advertisement`).' };
+  }
+
+  let draft = String(rawDraft || '').trim();
+  if (titleHint && !/^#{1,3}\s/m.test(draft)) {
+    draft = `# :fx_crown: **${titleHint}**\n\n${draft}`;
+  }
+  const formatted = mode === 'format_only'
+    ? await ann.prepareAnnouncementText(draft, guild, cl, { pingMode: ping })
+    : await ann.polishAnnouncementWithGemini(draft, { guild, client: cl, titleHint, pingMode: ping });
+
+  if (preview) {
+    const pid = ann.createPendingRecord({
+      type: 'preview',
+      actorId: actorUser.id,
+      guildId: guild.id,
+      channelIds: channels.map(c => c.id),
+      content: formatted,
+      rawDraft: draft,
+      pingMode: ping,
+      files,
+    });
+    const targetLabel = channels.map(c => `<#${c.id}>`).join(' & ');
+    return {
+      content: `**Announcement Preview** → ${targetLabel}\n\n${formatted.slice(0, 1750)}`,
+      components: ann.buildPreviewComponents(pid, true),
+      files,
+      allowedMentions: { parse: [] },
+    };
+  }
+
+  const res = await ann.publishAnnouncement({
+    guild,
+    actorMember,
+    actorUser,
+    channels,
+    content: formatted,
+    files,
+  });
+  if (!res.posted.length) {
+    return { content: `❌ Announcement post nahi ho saki: ${res.errors.join(' | ') || 'Unknown error'}` };
+  }
+  const undoId = ann.createPendingRecord({
+    type: 'undo',
+    actorId: actorUser.id,
+    guildId: guild.id,
+    posted: res.posted,
+  });
+  const links = res.posted.map(p => `<#${p.channelId}> → ${p.url}`).join('\n');
+  const errNote = res.errors.length ? `\n⚠️ Failed: ${res.errors.join(' | ')}` : '';
+  return {
+    content: `📣 **Announcement Live!**\n${links}${errNote}`,
+    components: ann.buildUndoComponent(undoId),
+    allowedMentions: { parse: [] },
+  };
 }
 
 async function handlePlayRequest(voiceChannel, user, query) {
@@ -505,16 +584,88 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (!inVaultGuild) {
         if (!AUTHORIZED_EXTERNAL_USERS.has(interaction.user.id)) {
           return interaction.reply({
-            content: "🔒 Flex AI DM & Personal App access sirf **DANGERxDEV** / **Vault_OP** ke liye active hai! Server usage ke liye VaultOp's Glacier join karo.",
+            content: "🔒 Flex AI DM & Personal App access sirf **DANGERxDEV**, **Vault_OP**, aur **Zyren** ke liye active hai! Server usage ke liye VaultOp's Glacier join karo.",
             flags: MessageFlags.Ephemeral,
           }).catch(() => {});
         }
         if (GUILD_ONLY_COMMANDS.has(commandName)) {
           return interaction.reply({
-            content: "🏠 Yeh server/music/mod command sirf **VaultOp's Glacier** mein chalega! DMs, Group DMs & external apps mein `/ask`, `/analyze`, `/pic`, `/imagine`, `/qr`, `/mcserver`, `/memory`, `/remind`, `/userinfo` use karo.",
+            content: "🏠 Yeh server/music/mod command sirf **VaultOp's Glacier** mein chalega! DMs & external apps mein `/announce`, `/ask`, `/analyze`, `/pic`, `/imagine`, `/qr`, `/mcserver`, `/memory`, `/remind`, `/userinfo` use karo.",
             flags: MessageFlags.Ephemeral,
           }).catch(() => {});
         }
+      }
+
+      if (commandName === 'announce') {
+        if (!vaultGuild) {
+          return interaction.reply({ content: '❌ VaultOp\'s Glacier server abhi cache mein ready nahi hai.', flags: MessageFlags.Ephemeral }).catch(() => {});
+        }
+        const vaultMember = inVaultGuild
+          ? member
+          : (vaultGuild.members.cache.get(interaction.user.id) || await vaultGuild.members.fetch(interaction.user.id).catch(() => null));
+        if (!ann.canAnnounce(interaction.user.id, vaultMember, vaultGuild)) {
+          return interaction.reply({ content: '❌ Announcement access sirf **DANGERxDEV**, **Vault_OP**, **Zyren**, ya **Manage Messages / Admin** staff ke liye active hai!', flags: MessageFlags.Ephemeral }).catch(() => {});
+        }
+
+        const target = interaction.options.getString('target', true);
+        const rawMessage = interaction.options.getString('message') || '';
+        const mode = interaction.options.getString('mode') || 'ai_polish';
+        const ping = interaction.options.getString('ping') || 'spoiler_everyone';
+        const previewOpt = interaction.options.getBoolean('preview');
+        const preview = previewOpt === null ? true : previewOpt;
+        const imgAtt = interaction.options.getAttachment('image');
+        const files = imgAtt?.url ? [{ attachment: imgAtt.url, name: imgAtt.name || 'banner.png' }] : [];
+
+        if (!rawMessage.trim()) {
+          const cfgId = ann.createPendingRecord({
+            type: 'modal_cfg',
+            actorId: interaction.user.id,
+            guildId: vaultGuild.id,
+            target,
+            channelIdFallback: inVaultGuild ? interaction.channelId : null,
+            mode,
+            ping,
+            preview,
+            files,
+          });
+          const modal = new ModalBuilder()
+            .setCustomId(`announce_modal:${cfgId}`)
+            .setTitle('Flex AI Announcement Composer');
+          const titleInput = new TextInputBuilder()
+            .setCustomId('ann_title')
+            .setLabel('Title (Optional — leave blank if in text)')
+            .setStyle(TextInputStyle.Short)
+            .setRequired(false)
+            .setMaxLength(120);
+          const bodyInput = new TextInputBuilder()
+            .setCustomId('ann_body')
+            .setLabel('Paste Draft / Event Details (Multi-line)')
+            .setStyle(TextInputStyle.Paragraph)
+            .setRequired(true)
+            .setMaxLength(3000)
+            .setPlaceholder('Paste your full event/ad text here... Normal emojis auto-upgrade to animated Flex AI emojis!');
+          modal.addComponents(
+            new ActionRowBuilder().addComponents(titleInput),
+            new ActionRowBuilder().addComponents(bodyInput)
+          );
+          return await interaction.showModal(modal);
+        }
+
+        await interaction.deferReply({ flags: inVaultGuild ? MessageFlags.Ephemeral : undefined }).catch(() => {});
+        const resPayload = await runAnnouncementPrepare({
+          guild: vaultGuild,
+          client,
+          actorUser: interaction.user,
+          actorMember: vaultMember,
+          fallbackCh: inVaultGuild ? interaction.channel : null,
+          target,
+          rawDraft: rawMessage,
+          mode,
+          ping,
+          preview,
+          files,
+        });
+        return interaction.editReply(resPayload).catch(() => {});
       }
 
       const state = inVaultGuild ? getGuildMusicState(interaction.guild.id) : {};
@@ -1155,6 +1306,40 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
     }
 
+    // --- B2. MODAL SUBMISSIONS ---
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('announce_modal:')) {
+      const cfgId = interaction.customId.split(':')[1];
+      const cfg = ann.getPendingRecord(cfgId);
+      if (!cfg) {
+        return interaction.reply({ content: '⌛ Announcement form expired — `/announce` dobara run karo.', flags: MessageFlags.Ephemeral }).catch(() => {});
+      }
+      ann.deletePendingRecord(cfgId);
+      const vaultGuild = client.guilds.cache.get(cfg.guildId) || client.guilds.cache.get(ALLOWED_GUILD_ID);
+      const inVaultGuild = interaction.guildId === ALLOWED_GUILD_ID && Boolean(interaction.guild);
+      const vaultMember = vaultGuild
+        ? (vaultGuild.members.cache.get(interaction.user.id) || await vaultGuild.members.fetch(interaction.user.id).catch(() => null))
+        : null;
+      const titleVal = interaction.fields.getTextInputValue('ann_title')?.trim() || '';
+      const bodyVal = interaction.fields.getTextInputValue('ann_body')?.trim() || '';
+      await interaction.deferReply({ flags: inVaultGuild ? MessageFlags.Ephemeral : undefined }).catch(() => {});
+      const fallbackCh = cfg.channelIdFallback ? vaultGuild?.channels?.cache?.get(cfg.channelIdFallback) : null;
+      const resPayload = await runAnnouncementPrepare({
+        guild: vaultGuild,
+        client,
+        actorUser: interaction.user,
+        actorMember: vaultMember,
+        fallbackCh,
+        target: cfg.target,
+        rawDraft: bodyVal,
+        titleHint: titleVal,
+        mode: cfg.mode,
+        ping: cfg.ping,
+        preview: cfg.preview,
+        files: cfg.files || [],
+      });
+      return interaction.editReply(resPayload).catch(() => {});
+    }
+
     // --- C. BUTTON INTERACTIONS ---
     if (interaction.isButton()) {
       if (interaction.customId.startsWith('help_cat:')) {
@@ -1162,8 +1347,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const inVault = interaction.guildId === ALLOWED_GUILD_ID && Boolean(interaction.guild);
         return await interaction.update(buildHelpPayload(cat, inVault, client)).catch(() => {});
       }
+      const vaultGuildFallback = client.guilds.cache.get(ALLOWED_GUILD_ID) || null;
       if (await handleMediaButtonInteraction(interaction)) return;
-      if (await handleTaskButtonInteraction(interaction)) return;
+      if (await handleTaskButtonInteraction(interaction, vaultGuildFallback)) return;
     }
 
     // Instant player mutation + single-roundtrip interaction.update (zero defer+PATCH lag)

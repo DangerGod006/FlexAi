@@ -13,6 +13,7 @@ const { extractMultimodalPayload, renderQuickChartPng, generateCustomQrPng } = r
 const { renderCustomEmojis, buildEmojiPromptGuide, fxEmoji, emojisToTokens, ensureEmojisLoaded } = require('./emojiHelper');
 const userMemory = require('./userMemory');
 const { recordUserBurst, executePlayfulSpamTimeout, tryFastDiscordTask, executeAiPlannedTask } = require('./discordTasks');
+const { ZYREN_ID, AUTHORIZED_DM_USERS } = require('./announcementHelper');
 
 const FOUNDER_ID = '1332221327959920691'; // DANGERxDEV — Server Leadz
 const VAULT_OWNER_ID = '750991421464379402'; // Vault_OP — Owner & Host
@@ -284,6 +285,7 @@ function buildSystemInstruction(memberContext, liveExtras, callerPermsText, hasA
     '- Attach searched image/GIF/skin **ONLY when the user explicitly asks to see/send/generate/search a photo/pic/GIF/meme/wallpaper/avatar/skin** (NEVER emit `{"media":...}` during normal banter, greetings, or insults!): `{"media":{"type":"search"|"generate"|"gif"|"mc_skin","query":"clean English query"}}` (CRITICAL: NEVER use `"type":"generate"` for any VaultOP staff/member like DANGER, Vault_OP, Zyren/Zyrn, Draven, Endyman, Aria, SUJI, Spacy, Rishav, Scar — they ALWAYS keep their exact saved/real photo!)',
     '- Render a real PNG chart when analyzing stats/CSV/trends or when user asks for a chart/graph: `{"chart":{"type":"bar"|"line"|"pie"|"doughnut","title":"Title","labels":["A","B"],"datasets":[{"label":"Metric","data":[10,25]}]}}`',
     `- Execute Discord task cleanly if asked conversationally (Caller perms: ${callerPermsText}): \`{"task":{"action":"purge|timeout|untimeout|warn|slowmode|lock|unlock|nick|role_add|role_remove|poll|remind|announce",...}}\``,
+    '- **ANNOUNCEMENT POWER TOOL (DM OR SERVER — FOR DANGERxDEV, VAULT_OP, ZYREN & ADMIN STAFF):** If caller asks to format, rewrite, or post an announcement/ad in `#announcements`, `#advertisement`, `both`, `#update-board`, `#bulletin-board`, or `#staff-notice`: write the FULL ready-to-post compact announcement inside `task.content` using ONLY clean VaultOp markdown (`# :fx_crown: **TITLE**`, `> **hook**`, `` `pills` ``, `━━━━━━━━━━━━━━━━━━━━━━`, `### :fx_fire: **DETAILS**`) + bare verified custom tokens (`:fx_crown: :fx_fire: :fx_trophy: :fx_money: :fx_arcade: :fx_clock: :fx_rocket: :fx_bell: :fx_warn: :fx_check: :fx_bolt: :fx_sparkles: :giveway: :bluetick: :yellow_arrow: :mc: :discord:` — ZERO normal Unicode emojis, ZERO `*italics*`), preserve exact links/prizes/rules, end with `||@everyone||` if pinging, and emit `{"task":{"action":"announce","channels":["announcements","advertisement"],"content":"...","ping":"spoiler_everyone"|"everyone"|"none","polish":false,"preview":false}}` (set `"preview":true` if user only asked for a draft/preview without posting yet, or use `"channels":["advertisement","announcements"]` for both!).',
     '- **PLAYFUL BANTER vs ANTI-SPAM RULE:** NEVER claim or apply a 1-hour timeout during jokes/banter! On casual chatting NEVER emit `{"task":{"action":"timeout"...}}`. ONLY if the user heavily spams or repeats the exact same word/line 3+ times (`[ANTI-SPAM NOTICE]`), you may issue a fun 1–2 min chill timeout (`{"task":{"action":"playful_timeout","duration":"1m","reason":"..."}}` — strictly max `2m`).',
     '',
     liveExtras,
@@ -444,9 +446,9 @@ async function handleAiMessage(message, client, overridePrompt = null, opts = {}
   if (!message || message.author?.bot) return;
   const isDm = !message.guild;
   if (!isDm && message.guild.id !== ALLOWED_GUILD_ID) return;
-  if (isDm && message.author.id !== FOUNDER_ID && message.author.id !== VAULT_OWNER_ID) {
+  if (isDm && !AUTHORIZED_DM_USERS.has(message.author.id)) {
     await message.reply({
-      content: '🔒 Direct DM & Personal App control sirf **DANGERxDEV** / **Vault_OP** ke liye locked hai. VaultOp server chat ke liye server join karo!',
+      content: '🔒 Direct DM & Personal App control sirf **DANGERxDEV**, **Vault_OP**, aur **Zyren** ke liye active hai. Server chat ke liye VaultOp\'s Glacier join karo!',
       allowedMentions: { parse: [], repliedUser: false },
     }).catch(() => {});
     return;
@@ -640,7 +642,12 @@ async function handleAiMessage(message, client, overridePrompt = null, opts = {}
     photoAssetInitial ? `[MEDIA ATTACHED]: Attached "${photoAssetInitial.title}" automatically.` : '',
   ].filter(Boolean).join('\n\n');
 
-  const callerPermsText = isDm ? 'Direct DM (Owner / Bot Creator)' : summarizeCallerPerms(message.member, message.guild);
+  const dmMember = isDm && effectiveGuild
+    ? (effectiveGuild.members.cache.get(message.author.id) || await effectiveGuild.members.fetch(message.author.id).catch(() => null))
+    : null;
+  const callerPermsText = isDm
+    ? (dmMember ? `Direct DM (${summarizeCallerPerms(dmMember, effectiveGuild)})` : (AUTHORIZED_DM_USERS.has(message.author.id) ? 'Direct DM (Authorized Announcer)' : 'Direct DM'))
+    : summarizeCallerPerms(message.member, message.guild);
   const refSnippet = summarizeDiscordMessage(refMsg);
   const refAuthorLabel = refMsg?.member?.displayName || refMsg?.author?.username || 'User';
   let effectivePrompt = text;
@@ -670,9 +677,17 @@ async function handleAiMessage(message, client, overridePrompt = null, opts = {}
   }
 
   let taskNote = '';
-  if (!isDm && meta?.task && !hasAttachments) {
-    const taskRes = await executeAiPlannedTask(message, meta.task);
-    if (taskRes?.text && !taskRes.silentSuccess) taskNote = `\n\n${taskRes.text}`;
+  let taskComponents = [];
+  let taskPreviewPayload = null;
+  const allowTaskInContext = Boolean(meta?.task && ((!isDm && !hasAttachments) || ['announce', 'remind'].includes(String(meta.task.action || '').toLowerCase())));
+  if (allowTaskInContext) {
+    const taskRes = await executeAiPlannedTask(message, meta.task, effectiveGuild);
+    if (taskRes?.previewPayload) {
+      taskPreviewPayload = taskRes.previewPayload;
+    } else if (taskRes?.text && !taskRes.silentSuccess) {
+      taskNote = `\n\n${taskRes.text}`;
+      if (Array.isArray(taskRes.components)) taskComponents = taskRes.components;
+    }
   }
   if (!isDm && meta?.music?.action && !hasNonAudioAtt) {
     const mAct = String(meta.music.action).toLowerCase();
@@ -699,7 +714,13 @@ async function handleAiMessage(message, client, overridePrompt = null, opts = {}
     ...(photoAsset?.file ? [photoAsset.file] : []),
     ...(chartAttachment ? [chartAttachment] : []),
   ];
-  const components = [...(photoAsset?.components || [])];
+  if (taskPreviewPayload) {
+    recordChannelMessage(message.channel.id, 'Flex AI', taskPreviewPayload.content.slice(0, 260));
+    userMemory.recordTopicSummary(message.author, message.channel?.name || 'dm', queryText || '[Announcement Draft]', 'Generated Announcement Preview');
+    return await message.reply(taskPreviewPayload).catch(() => {});
+  }
+
+  const components = [...(photoAsset?.components || []), ...taskComponents];
 
   const wantsVaultCard = !photoAsset && !chartAttachment && /vault\s*op.{0,24}(?:live|stream|yt|youtube|channel|video|subs|insta|instagram|social)|vaultoplive|vaultopp|youtube|yt\s*(?:channel|update|video)|\b(?:insta|instagram)\b|\blive\s*(?:hai|now|stream|ho|kab)\b|\b(?:stream\s*updates?|latest\s*(?:stream|video)|new\s*(?:stream|video)|subs(?:cribers?)?)\b/i.test(lower);
   const embeds = [];

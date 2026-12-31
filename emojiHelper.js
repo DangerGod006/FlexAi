@@ -63,18 +63,28 @@ async function ensureEmojisLoaded(client) {
   } catch {}
 }
 
+function isUsableEmoji(em) {
+  if (!em || em.available === false) return false;
+  try {
+    if (em.roles && typeof em.roles.size === 'number' && em.roles.size > 0) return false;
+    if (Array.isArray(em.roles) && em.roles.length > 0) return false;
+  } catch {}
+  return true;
+}
+
 function findInCache(cache, name) {
   if (!cache) return null;
   const lower = String(name || '').toLowerCase();
   if (typeof cache.find === 'function') {
-    return cache.find(e => e.name === name) || cache.find(e => String(e.name || '').toLowerCase() === lower);
+    return cache.find(e => isUsableEmoji(e) && e.name === name)
+      || cache.find(e => isUsableEmoji(e) && String(e.name || '').toLowerCase() === lower);
   }
   if (typeof cache.values === 'function') {
     for (const e of cache.values()) {
-      if (e?.name === name) return e;
+      if (isUsableEmoji(e) && e.name === name) return e;
     }
     for (const e of cache.values()) {
-      if (String(e?.name || '').toLowerCase() === lower) return e;
+      if (isUsableEmoji(e) && String(e.name || '').toLowerCase() === lower) return e;
     }
   }
   return null;
@@ -84,12 +94,12 @@ function findByIdInCache(cache, id) {
   if (!cache || !id) return null;
   if (typeof cache.get === 'function') {
     const direct = cache.get(id);
-    if (direct) return direct;
+    if (isUsableEmoji(direct)) return direct;
   }
-  if (typeof cache.find === 'function') return cache.find(e => e.id === id);
+  if (typeof cache.find === 'function') return cache.find(e => isUsableEmoji(e) && e.id === id);
   if (typeof cache.values === 'function') {
     for (const e of cache.values()) {
-      if (e?.id === id) return e;
+      if (isUsableEmoji(e) && e.id === id) return e;
     }
   }
   return null;
@@ -98,6 +108,12 @@ function findByIdInCache(cache, id) {
 function findEmojiById(guild, client, id) {
   return findByIdInCache(client?.application?.emojis?.cache, id)
     || findByIdInCache(guild?.emojis?.cache, id)
+    || null;
+}
+
+function findAnyEmojiByIdRaw(guild, client, id) {
+  return client?.application?.emojis?.cache?.get?.(id)
+    || guild?.emojis?.cache?.get?.(id)
     || null;
 }
 
@@ -153,6 +169,17 @@ function emojisToTokens(text) {
   return out.replace(/[ \t]{2,}/g, ' ').trim();
 }
 
+const UNAVAILABLE_EMOJI_FALLBACKS = {
+  cmoney: ['fx_money', 'buy', 'fx_rich'],
+  payout: ['fx_trophy', 'fx_money', 'buy'],
+  rulesblue: ['fx_warn', 'Server_Guidlines', 'SUPPORT'],
+  rules: ['fx_warn', 'Server_Guidlines', 'SUPPORT'],
+  crystalball: ['fx_crystal'],
+  spider_dlg_giveaway: ['giveway', 'fx_party'],
+  trophy: ['fx_trophy'],
+  swords: ['fx_bolt', 'op', 'fx_fire'],
+};
+
 function renderCustomEmojis(text, guild, client, maxDecorative = 2) {
   let out = repairBrokenEmojiMarkup(text, guild, client);
   const isStructuredCard = /\n\s*(?:#{1,3}\s|[-*>]\s|\d+\.\s)/.test(out);
@@ -170,7 +197,8 @@ function renderCustomEmojis(text, guild, client, maxDecorative = 2) {
         resolved = fxEmoji(baseKey, guild, client);
       }
       if (!resolved) {
-        resolved = findEmojiStr(guild, client, [rawName, `fx_${baseKey}`, baseKey], '');
+        const fbNames = UNAVAILABLE_EMOJI_FALLBACKS[baseKey] || [];
+        resolved = findEmojiStr(guild, client, [rawName, `fx_${baseKey}`, baseKey, ...fbNames], '');
       }
       if (!resolved) return '';
       if (STRUCTURAL_TOKENS.has(baseKey)) return resolved;
@@ -184,7 +212,8 @@ function renderCustomEmojis(text, guild, client, maxDecorative = 2) {
       return fxEmoji(key, guild, client);
     }
     if (!ALIAS_SPECS[key] && !UNICODE_FALLBACKS[key]) {
-      const direct = findEmojiStr(guild, client, [`fx_${key}`, key], '');
+      const fbNames = UNAVAILABLE_EMOJI_FALLBACKS[key] || [];
+      const direct = findEmojiStr(guild, client, [`fx_${key}`, key, ...fbNames], '');
       if (!direct) return '';
       if (decorativeUsed >= effectiveMax) return '';
       decorativeUsed++;
@@ -216,6 +245,13 @@ function buildEmojiPromptGuide() {
 module.exports = {
   ALIAS_SPECS,
   UNICODE_FALLBACKS,
+  UNAVAILABLE_EMOJI_FALLBACKS,
+  isUsableEmoji,
+  findInCache,
+  findEmojiById,
+  findAnyEmojiByIdRaw,
+  findEmojiStr,
+  formatEmojiObj,
   fxEmoji,
   ensureEmojisLoaded,
   repairBrokenEmojiMarkup,

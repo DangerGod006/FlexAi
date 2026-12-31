@@ -221,6 +221,58 @@ const universalAppCommands = [
     .addStringOption(o => o.setName('address').setDescription('Server IP/domain (defaults to VaultOP Event Server as.vaultmc.in)').setRequired(false)),
 
   new SlashCommandBuilder()
+    .setName('announce')
+    .setDescription('📣 Craft, auto-emoji & post clean announcements to #announcements / #advertisement (DM & Server)')
+    .addStringOption(o =>
+      o.setName('target')
+        .setDescription('Where should Flex AI post this announcement?')
+        .addChoices(
+          { name: 'Both (#announcements + #advertisement)', value: 'both' },
+          { name: '#announcements (Main Announcements)', value: 'announcements' },
+          { name: '#advertisement (Advertisement Channel)', value: 'advertisement' },
+          { name: '#update-board (Update Board)', value: 'update_board' },
+          { name: '#bulletin-board (Bulletin Board)', value: 'bulletin_board' },
+          { name: '#staff-notice (Staff Notice)', value: 'staff_notice' },
+          { name: 'Current Channel (Server Only)', value: 'current' }
+        )
+        .setRequired(true)
+    )
+    .addStringOption(o =>
+      o.setName('message')
+        .setDescription('Paste text here (or leave blank to open multi-line composer popup!)')
+        .setRequired(false)
+    )
+    .addStringOption(o =>
+      o.setName('mode')
+        .setDescription('How should Flex AI style emojis & layout?')
+        .addChoices(
+          { name: 'AI Polish + Animated Custom Emojis (Recommended)', value: 'ai_polish' },
+          { name: 'Keep Exact Text + Upgrade All Emojis', value: 'format_only' }
+        )
+        .setRequired(false)
+    )
+    .addStringOption(o =>
+      o.setName('ping')
+        .setDescription('Include @everyone ping?')
+        .addChoices(
+          { name: '||@everyone|| (Spoiler Ping — Recommended)', value: 'spoiler_everyone' },
+          { name: '@everyone (Direct Ping)', value: 'everyone' },
+          { name: 'No Ping', value: 'none' }
+        )
+        .setRequired(false)
+    )
+    .addBooleanOption(o =>
+      o.setName('preview')
+        .setDescription('Show preview with Post/Re-Polish buttons first? (Default: true)')
+        .setRequired(false)
+    )
+    .addAttachmentOption(o =>
+      o.setName('image')
+        .setDescription('Optional event banner/poster image to attach')
+        .setRequired(false)
+    ),
+
+  new SlashCommandBuilder()
     .setName('help')
     .setDescription('❄️ Explore Flex AI Max commands, 24/7 Music, VC TTS, AI Vision & VaultOP tools'),
 ].map(cmd => cmd

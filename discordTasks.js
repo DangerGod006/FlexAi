@@ -14,6 +14,7 @@ const { getQueue, createQueue, enqueueQueryTracks, getGuildMusicState, saveGuild
 const { fetchSongLyrics } = require('./techTools');
 const userMemory = require('./userMemory');
 const { fxEmoji } = require('./emojiHelper');
+const ann = require('./announcementHelper');
 
 const pendingDestructive = new Map();
 const recentUserBursts = new Map();
@@ -924,10 +925,16 @@ async function tryFastDiscordTask(message, cleanText) {
 /**
  * Execute an AI-planned `<flex_task>` safely with full permission verification.
  */
-async function executeAiPlannedTask(message, task) {
-  if (!task || !task.action || !message?.guild) return null;
-  const { guild, channel, member, author } = message;
+async function executeAiPlannedTask(message, task, effectiveGuild = null) {
+  if (!task || !task.action || !message) return null;
+  const guild = message.guild || effectiveGuild;
+  const { channel, author } = message;
+  const member = message.member || (guild ? guild.members.cache.get(author.id) || await guild.members.fetch(author.id).catch(() => null) : null);
   const act = String(task.action).toLowerCase();
+
+  // Only announce & remind are supported outside a server (1-on-1 DM mode)
+  if (!message.guild && act !== 'announce' && act !== 'remind') return null;
+  if (!guild) return null;
 
   try {
     if (act === 'purge') {
@@ -1033,19 +1040,81 @@ async function executeAiPlannedTask(message, task) {
         return { ok: true, text: `🔊 Volume set to \`${applied}%\`!` };
       }
     }
-    if (act === 'announce' && task.message) {
-      const targetCh = resolveTargetChannel(guild, message, task.channelId);
-      if (!hasChannelPerm(member, targetCh, PermissionsBitField.Flags.ManageMessages, guild)) {
-        return { ok: false, text: '❌ Announcement post karne ke liye **Manage Messages** permission chahiye!' };
+    if (act === 'announce') {
+      if (!ann.canAnnounce(author.id, member, guild)) {
+        return { ok: false, text: '❌ Announcement access sirf **DANGERxDEV**, **Vault_OP**, **Zyren**, ya **Manage Messages / Admin** staff ke liye active hai!' };
       }
-      const emb = new EmbedBuilder()
-        .setColor('#00E5FF')
-        .setTitle(String(task.title || '📢 Announcement').slice(0, 200))
-        .setDescription(String(task.message).slice(0, 3500))
-        .setFooter({ text: `Posted by ${member.displayName}` })
-        .setTimestamp();
-      await targetCh.send({ embeds: [emb] });
-      return { ok: true, text: `📣 Announcement <#${targetCh.id}> mein post ho gayi!` };
+      let draft = String(task.content || task.message || '').trim();
+      if (!draft) {
+        return { ok: false, text: '❌ Announcement content empty hai — text/draft bhejo ya `/announce` use karo!' };
+      }
+      if (task.title && !/^#{1,3}\s/m.test(draft)) {
+        draft = `# :fx_crown: **${String(task.title).trim()}**\n\n${draft}`;
+      }
+      const channels = ann.resolveTargetChannels(guild, task.channels || task.target || task.channelId || 'announcements', channel);
+      if (!channels.length) {
+        return { ok: false, text: '❌ Target announcement channel nahi mila (`#announcements`, `#advertisement`, ya `both` likho).' };
+      }
+
+      const pingMode = task.ping || (/@everyone/i.test(draft) ? 'auto' : 'none');
+      const client = message.client || guild.client;
+      const formatted = task.polish
+        ? await ann.polishAnnouncementWithGemini(draft, { guild, client, titleHint: task.title || '', pingMode })
+        : await ann.prepareAnnouncementText(draft, guild, client, { pingMode });
+
+      const files = [...(message.attachments?.values?.() || [])]
+        .filter(a => a?.url && (/^image\//i.test(a.contentType || '') || /\.(?:png|jpe?g|webp|gif)$/i.test(a.name || '')))
+        .slice(0, 4)
+        .map(a => ({ attachment: a.url, name: a.name || 'banner.png' }));
+
+      if (task.preview) {
+        const pid = ann.createPendingRecord({
+          type: 'preview',
+          actorId: author.id,
+          guildId: guild.id,
+          channelIds: channels.map(c => c.id),
+          content: formatted,
+          rawDraft: draft,
+          pingMode,
+          files,
+        });
+        const targetLabel = channels.map(c => `<#${c.id}>`).join(' & ');
+        return {
+          ok: true,
+          previewPayload: {
+            content: `**Preview Ready** → ${targetLabel}\n\n${formatted.slice(0, 1750)}`,
+            components: ann.buildPreviewComponents(pid, true),
+            files,
+            allowedMentions: { parse: [], repliedUser: false },
+          },
+          text: `📣 **Preview Ready** for ${targetLabel} — niche button se **Post Announcement** dabao!`,
+        };
+      }
+
+      const res = await ann.publishAnnouncement({
+        guild,
+        actorMember: member,
+        actorUser: author,
+        channels,
+        content: formatted,
+        files,
+      });
+      if (!res.posted.length) {
+        return { ok: false, text: `❌ Announcement post nahi ho saki: ${res.errors.join(' | ') || 'Unknown error'}` };
+      }
+      const undoId = ann.createPendingRecord({
+        type: 'undo',
+        actorId: author.id,
+        guildId: guild.id,
+        posted: res.posted,
+      });
+      const linkSummary = res.posted.map(p => `<#${p.channelId}> → ${p.url}`).join('\n');
+      const errNote = res.errors.length ? `\n⚠️ Failed: ${res.errors.join(' | ')}` : '';
+      return {
+        ok: true,
+        text: `📣 **Announcement Live!**\n${linkSummary}${errNote}`,
+        components: ann.buildUndoComponent(undoId),
+      };
     }
   } catch (err) {
     return { ok: false, text: `⚠️ Task error: ${err.message}` };
@@ -1053,8 +1122,98 @@ async function executeAiPlannedTask(message, task) {
   return null;
 }
 
-async function handleTaskButtonInteraction(interaction) {
-  const { customId, user, guild } = interaction;
+async function handleTaskButtonInteraction(interaction, fallbackGuild = null) {
+  const { customId, user } = interaction;
+  const guild = interaction.guild || fallbackGuild;
+
+  if (customId.startsWith('ann_post:') || customId.startsWith('ann_repolish:') || customId.startsWith('ann_cancel:') || customId.startsWith('ann_undo:')) {
+    const [kind, recId] = customId.split(':');
+    const rec = ann.getPendingRecord(recId);
+    if (!rec) {
+      await interaction.reply({ content: '⌛ Announcement session expired — dobara `/announce` ya message bhejo.', flags: MessageFlags.Ephemeral }).catch(() => {});
+      return true;
+    }
+    const targetGuild = guild || interaction.client.guilds.cache.get(rec.guildId);
+    const member = targetGuild ? (targetGuild.members.cache.get(user.id) || await targetGuild.members.fetch(user.id).catch(() => null)) : null;
+    if (rec.actorId !== user.id && !isTopAuthority(member, targetGuild)) {
+      await interaction.reply({ content: '❌ Sirf jisne yeh announcement banayi wahi use control kar sakta hai.', flags: MessageFlags.Ephemeral }).catch(() => {});
+      return true;
+    }
+
+    if (kind === 'ann_cancel') {
+      ann.deletePendingRecord(recId);
+      await interaction.update({ content: '❎ Announcement cancelled — kuch post nahi hua.', embeds: [], components: [] }).catch(() => {});
+      return true;
+    }
+
+    if (kind === 'ann_repolish') {
+      await interaction.deferUpdate().catch(() => {});
+      const polished = await ann.polishAnnouncementWithGemini(rec.rawDraft || rec.content, {
+        guild: targetGuild,
+        client: interaction.client,
+        pingMode: rec.pingMode || 'spoiler_everyone',
+      });
+      rec.content = polished;
+      const targetLabel = (rec.channelIds || []).map(id => `<#${id}>`).join(' & ');
+      await interaction.editReply({
+        content: `**Updated Preview** → ${targetLabel}\n\n${polished.slice(0, 1750)}`,
+        components: ann.buildPreviewComponents(recId, true),
+        allowedMentions: { parse: [] },
+      }).catch(() => {});
+      return true;
+    }
+
+    if (kind === 'ann_post') {
+      await interaction.deferUpdate().catch(() => {});
+      const channels = (rec.channelIds || [])
+        .map(id => targetGuild?.channels?.cache?.get(id))
+        .filter(Boolean);
+      const res = await ann.publishAnnouncement({
+        guild: targetGuild,
+        actorMember: member,
+        actorUser: user,
+        channels,
+        content: rec.content,
+        files: rec.files || [],
+      });
+      ann.deletePendingRecord(recId);
+      if (!res.posted.length) {
+        await interaction.editReply({
+          content: `❌ Announcement post nahi ho saki: ${res.errors.join(' | ') || 'Unknown error'}`,
+          components: [],
+        }).catch(() => {});
+        return true;
+      }
+      const undoId = ann.createPendingRecord({ type: 'undo', actorId: user.id, guildId: targetGuild.id, posted: res.posted });
+      const links = res.posted.map(p => `<#${p.channelId}> → ${p.url}`).join('\n');
+      const errNote = res.errors.length ? `\n⚠️ Failed: ${res.errors.join(' | ')}` : '';
+      await interaction.editReply({
+        content: `📣 **Announcement Live!**\n${links}${errNote}`,
+        components: ann.buildUndoComponent(undoId),
+        allowedMentions: { parse: [] },
+      }).catch(() => {});
+      return true;
+    }
+
+    if (kind === 'ann_undo') {
+      await interaction.deferUpdate().catch(() => {});
+      let deleted = 0;
+      for (const item of rec.posted || []) {
+        const ch = targetGuild?.channels?.cache?.get(item.channelId);
+        const msg = ch ? await ch.messages.fetch(item.messageId).catch(() => null) : null;
+        if (msg) {
+          await msg.delete().then(() => { deleted++; }).catch(() => {});
+        }
+      }
+      ann.deletePendingRecord(recId);
+      await interaction.editReply({
+        content: `🗑️ **Announcement Deleted!** (${deleted}/${(rec.posted || []).length} message(s) removed.)`,
+        components: [],
+      }).catch(() => {});
+      return true;
+    }
+  }
+
   if (customId.startsWith('mem_clear:')) {
     const uid = customId.split(':')[1];
     if (uid !== user.id && user.id !== FOUNDER_ID && user.id !== VAULT_OWNER_ID) {
