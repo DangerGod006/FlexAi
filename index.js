@@ -586,7 +586,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
           const choices = await Promise.race([
             musicSources.fastSuggest(query),
-            new Promise(resolve => setTimeout(() => resolve([]), 2200)),
+            new Promise(resolve => setTimeout(() => resolve([]), 2400)),
           ]);
 
           if (Array.isArray(choices) && choices.length > 0) {

@@ -738,7 +738,9 @@ class GuildQueue {
           this.stagnantCount = 0;
         }
 
-        if (this.trackStartTime && Date.now() - this.trackStartTime > 12 * 60 * 1000) {
+        const maxTrackMs = this.currentTrack?.source === 'radio' ? 45 * 1000 : 12 * 60 * 1000;
+        if (this.trackStartTime && Date.now() - this.trackStartTime > maxTrackMs) {
+          if (this.currentTrack?.source === 'radio') this.failureCount = 0;
           this.trackStartTime = Date.now();
           this.player.stop();
         }
@@ -753,18 +755,25 @@ class GuildQueue {
     this.isTransitioning = true;
     try {
       if (this.currentTrack) {
+        if (this.currentTrack.source === 'radio') {
+          this.failureCount = 0;
+          this.retryAt = 0;
+          this.clearPreparedRadio();
+        }
         const playedTooShort = this.trackStartTime && (Date.now() - this.trackStartTime < 4000);
         if (this.trackFailed || playedTooShort) {
-          this.failureCount = Math.min(6, (this.failureCount || 0) + 1);
-          const delayMs = Math.min(8000, 1000 * 2 ** Math.min(this.failureCount - 1, 3));
+          this.failureCount = Math.min(10, (this.failureCount || 0) + 1);
+          const delayMs = this.currentTrack.isAutoDj
+            ? Math.min(2500, 400 * Math.min(this.failureCount, 5))
+            : Math.min(6000, 1000 * 2 ** Math.min(this.failureCount - 1, 3));
           this.retryAt = Date.now() + delayMs;
-          await new Promise(r => setTimeout(r, Math.min(delayMs, 2500)));
+          await new Promise(r => setTimeout(r, Math.min(delayMs, 1500)));
           if (this.closed || this.networkIdle) return;
         }
         if (this.loopMode === 'song' && !this.skipOnce && !this.trackFailed) {
           return await this.playTrack(this.currentTrack);
         }
-        if (!this.trackFailed) this.previousSongs.push(this.currentTrack);
+        if (!this.trackFailed && this.currentTrack.source !== 'radio') this.previousSongs.push(this.currentTrack);
         if (this.previousSongs.length > 30) this.previousSongs.shift();
       }
 
@@ -812,16 +821,20 @@ class GuildQueue {
       this.preparedRadio = null;
       let track = prepared?.track;
       if (!track) {
-        if ((this.failureCount || 0) >= 4) {
-          console.warn('[24/7 MUSIC FALLBACK] Using instant SomaFM live bridge after consecutive extractor failures...');
+        if ((this.failureCount || 0) >= 8) {
+          console.warn('[24/7 MUSIC FALLBACK] Temporary SomaFM bridge after consecutive extractor failures...');
           this.failureCount = 0;
           track = { ...sources.RADIO };
         } else {
-          try { track = await sources.resolve(getRandomSeed()); }
-          catch (err) {
-            console.warn('[RADIO RESOLVE FALLBACK]:', err?.message || err);
-            track = { ...sources.RADIO };
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              track = await sources.resolve(getRandomSeed());
+              if (track) break;
+            } catch (err) {
+              console.warn(`[RADIO RESOLVE ATTEMPT ${attempt + 1}]:`, err?.message || err);
+            }
           }
+          if (!track) track = { ...sources.RADIO };
         }
       }
       if (this.closed || this.networkIdle || this.isPaused || !this.autoplay || this.operation !== radioOperation) {
@@ -931,6 +944,9 @@ class GuildQueue {
       return track;
     } catch (error) {
       if (operation === this.operation) {
+        if (this.preparedRadio?.track && this.currentTrack && this.preparedRadio.track.url === this.currentTrack.url) {
+          this.clearPreparedRadio();
+        }
         this._intentionalStop = true;
         this.source?.close();
         this.source = null;
@@ -938,7 +954,7 @@ class GuildQueue {
         this.currentResource = null;
         try { this.player.stop(true); } catch { try { this.player.stop(); } catch {} }
         this._intentionalStop = false;
-        this.retryAt = Date.now() + Math.min(8000, 1200 * 2 ** Math.min(this.failureCount++, 3));
+        this.retryAt = Date.now() + Math.min(4000, 600 * Math.min(++this.failureCount, 5));
       }
       throw new Error(`${stage}: ${error?.message || error}`);
     } finally {
