@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const dns = require('dns');
 const { Readable, PassThrough } = require('stream');
 const { spawn } = require('child_process');
 const { resolveFfmpegPath } = require('./mediaBootstrap');
@@ -172,6 +173,7 @@ const ENGLISH_COMMON_WORDS = new Set([
 
 let cachedUserPrefs = null;
 const ttsAudioCache = new Map();
+const inflightTts = new Map();
 let edgeCooldownUntil = 0;
 
 function loadUserTtsPrefs() {
@@ -584,7 +586,7 @@ async function synthesizeEdgeTts(text, voiceCfg) {
           pitch: voiceCfg.pitch,
           volume: '+5%',
         }),
-        new Promise((_, rej) => setTimeout(() => rej(Error('Edge TTS timeout')), 9500)),
+        new Promise((_, rej) => setTimeout(() => rej(Error('Edge TTS timeout')), attempt === 0 ? 4200 : 4500)),
       ]);
       const buf = tts.toBuffer();
       if (buf && buf.length > 256) return buf;
@@ -596,7 +598,7 @@ async function synthesizeEdgeTts(text, voiceCfg) {
         edgeCooldownUntil = Date.now() + 25000;
         break;
       }
-      if (attempt === 0) await new Promise(r => setTimeout(r, 500));
+      if (attempt === 0) await new Promise(r => setTimeout(r, 100));
     }
   }
   throw lastErr || Error('Edge TTS failed');
@@ -612,7 +614,7 @@ async function synthesizeGoogleFallback(text, lang) {
     const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(tl)}&ttsspeed=${speed}&q=${encodeURIComponent(part)}`;
     const res = await fetch(url, {
       headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) throw Error(`Fallback TTS HTTP ${res.status}`);
     const b = Buffer.from(await res.arrayBuffer());
@@ -636,7 +638,7 @@ function getCachedTts(cacheKey) {
 }
 
 function setCachedTts(cacheKey, value) {
-  if (ttsAudioCache.size >= 24) {
+  if (ttsAudioCache.size >= 48) {
     const oldestKey = ttsAudioCache.keys().next().value;
     if (oldestKey !== undefined) ttsAudioCache.delete(oldestKey);
   }
@@ -651,19 +653,37 @@ async function synthesizeTtsAudio(text, voiceKey = DEFAULT_TTS_VOICE, langHint =
   const cacheKey = `${voiceCfg.key}::${lang}::${cadenceText.toLowerCase()}`;
   const cached = getCachedTts(cacheKey);
   if (cached) return cached;
+  if (inflightTts.has(cacheKey)) return inflightTts.get(cacheKey);
 
-  try {
-    const buffer = await synthesizeEdgeTts(cadenceText, voiceCfg);
-    const result = { buffer, voice: voiceCfg, lang, engine: 'edge', fallbackFlavor: null };
-    setCachedTts(cacheKey, result);
-    return result;
-  } catch (edgeErr) {
-    console.warn('[TTS EDGE FALLBACK]:', edgeErr?.message || edgeErr);
-    const fb = await synthesizeGoogleFallback(cadenceText, lang);
-    const result = { buffer: fb.buffer, voice: voiceCfg, lang, engine: 'gtx', fallbackFlavor: fb.fallbackFlavor };
-    setCachedTts(cacheKey, result);
-    return result;
-  }
+  const task = (async () => {
+    try {
+      const buffer = await synthesizeEdgeTts(cadenceText, voiceCfg);
+      const result = { buffer, voice: voiceCfg, lang, engine: 'edge', fallbackFlavor: null };
+      setCachedTts(cacheKey, result);
+      return result;
+    } catch (edgeErr) {
+      console.warn('[TTS EDGE FALLBACK]:', edgeErr?.message || edgeErr);
+      const fb = await synthesizeGoogleFallback(cadenceText, lang);
+      const result = { buffer: fb.buffer, voice: voiceCfg, lang, engine: 'gtx', fallbackFlavor: fb.fallbackFlavor };
+      setCachedTts(cacheKey, result);
+      return result;
+    }
+  })().finally(() => inflightTts.delete(cacheKey));
+
+  inflightTts.set(cacheKey, task);
+  return task;
+}
+
+function prefetchTtsAudio(text, voiceKey = DEFAULT_TTS_VOICE, langHint = null) {
+  return synthesizeTtsAudio(text, voiceKey, langHint).catch(() => null);
+}
+
+function warmTtsEngine() {
+  // Pre-warm Edge/Google TTS DNS entries without consuming Edge WebSocket rate quota
+  return Promise.all([
+    new Promise(r => dns.lookup('speech.platform.bing.com', () => r(true))),
+    new Promise(r => dns.lookup('translate.googleapis.com', () => r(true))),
+  ]);
 }
 
 function openTtsPcmStream(audioResult) {
@@ -734,5 +754,7 @@ module.exports = {
   buildChatMessageTtsLine,
   formatAiReplyForTts,
   synthesizeTtsAudio,
+  prefetchTtsAudio,
+  warmTtsEngine,
   openTtsPcmStream,
 };

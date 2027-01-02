@@ -69,6 +69,16 @@ function safeAiReply(text, incomingText = '', replyToLeader = false) {
   return value;
 }
 
+function withTimeout(promise, ms, fallback = null) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).catch(() => fallback),
+    new Promise(resolve => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 module.exports = {
   explicitMention,
   hasAudioAttachment,
@@ -78,4 +88,5 @@ module.exports = {
   readJson,
   redact,
   safeAiReply,
+  withTimeout,
 };

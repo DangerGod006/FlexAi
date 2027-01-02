@@ -2,7 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const { EmbedBuilder, AttachmentBuilder } = require('discord.js');
-const { explicitMention, hasAudioAttachment, resolveBotReplyTrigger, isAiChatChannel, redact, safeAiReply } = require('./botSafety');
+const { explicitMention, hasAudioAttachment, resolveBotReplyTrigger, isAiChatChannel, redact, safeAiReply, withTimeout } = require('./botSafety');
 const { hasLeadershipTaunt, detectBrutalRoastMode } = require('./respectRules');
 const { buildFounderRadarPromptContext } = require('./founderRadar');
 const { createQueue } = require('./conversationQueue');
@@ -642,13 +642,16 @@ async function handleAiMessage(message, client, overridePrompt = null, opts = {}
   const hasNonAudioAtt = hasAttachments && !hasAudio;
   const wantsVisualInspection = (hasNonAudioAtt || hasImgUrl || (refHasMedia && (!refFromBot || explicitlyAsksInspect))) && !/\b(?:send|bhej|bhejo|search|generate|banao|draw)\b/i.test(lower) && !rosterInfo.hasMemberMatch;
 
+  const extCapMs = opts?.ttsVoiceMode
+    ? (/\b(?:mc|minecraft|server|play|online|ip|port|yt|youtube|stream|video|subs?|instagram|insta|reel|followers)\b/i.test(queryText) ? 2200 : 1000)
+    : 6500;
   const [ytCtx, techCtx, channelFlow, photoAssetInitial, proxyTarget] = await Promise.all([
-    buildYouTubePromptContext(queryText),
-    buildTechKnowledgeContext(queryText, effectiveGuild, rosterInfo.hasMemberMatch),
+    withTimeout(buildYouTubePromptContext(queryText), extCapMs, ''),
+    withTimeout(buildTechKnowledgeContext(queryText, effectiveGuild, rosterInfo.hasMemberMatch), extCapMs, { contextText: '', mcCard: null }),
     getRecentChannelContext(message.channel, message.channel.id),
     wantsVisualInspection
       ? Promise.resolve(null)
-      : resolveMemberPhotoAsset(queryText, rosterInfo.photoTargetIds, effectiveGuild, rosterInfo.memberMap, message.author, null, message.channel.id),
+      : withTimeout(resolveMemberPhotoAsset(queryText, rosterInfo.photoTargetIds, effectiveGuild, rosterInfo.memberMap, message.author, null, message.channel.id), extCapMs, null),
     isDm ? Promise.resolve(null) : resolveProxyReplyTarget(message, client, queryText, targetUserIds, rosterInfo, refMsg, memberContext.displayName),
   ]);
 

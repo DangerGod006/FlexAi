@@ -487,7 +487,7 @@ class GuildQueue {
     if (this.watchdogInterval) clearInterval(this.watchdogInterval);
     this.watchdogInterval = setInterval(() => {
       this.checkHealth().catch(err => console.error('[WATCHDOG ERROR]:', err.message));
-    }, 5000);
+    }, 3000);
   }
 
   startProgressTicker() {
@@ -549,6 +549,7 @@ class GuildQueue {
     this.preparedRadio?.source?.close();
     this.preparedRadio = null;
     this.preparingRadio = null;
+    this._warmedQueueTrack = null;
   }
 
   primeRadio() {
@@ -561,13 +562,28 @@ class GuildQueue {
       try { track = await sources.resolve(getRandomSeed()); }
       catch { track = { ...sources.RADIO }; }
       if (epoch !== this.prefetchEpoch || this.closed || this.networkIdle) return;
-      // Cache next track metadata only (zero lingering child process/RAM)
+      await sources.warmTrackUrl(track).catch(() => null);
+      if (epoch !== this.prefetchEpoch || this.closed || this.networkIdle) return;
+      // Cache next track metadata + warmed direct URL (zero lingering child process/RAM)
       this.preparedRadio = { track, source: null, failed: false, created: Date.now() };
     })().catch(error => console.warn('[MUSIC PREBUFFER]', error.message)).finally(() => {
       if (this.preparingRadio === task) this.preparingRadio = null;
     });
     this.preparingRadio = task;
     return task;
+  }
+
+  primeNextMusic() {
+    if (this.closed || this.networkIdle || this.isPaused) return;
+    if (this.songs.length > 0) {
+      const nextQueued = this.songs[0];
+      if (nextQueued && this._warmedQueueTrack !== nextQueued) {
+        this._warmedQueueTrack = nextQueued;
+        sources.warmTrackUrl(nextQueued).catch(() => {});
+      }
+      return;
+    }
+    if (this.autoplay) this.primeRadio();
   }
 
   async conserveEmptyChannel() {
@@ -629,8 +645,8 @@ class GuildQueue {
         }
         return;
       }
-      if (this.isStarting && this.startingSince && Date.now() - this.startingSince > 45000) {
-        console.warn('[24/7 MUSIC] Track startup hung >45s; resetting player state...');
+      if (this.isStarting && this.startingSince && Date.now() - this.startingSince > 30000) {
+        console.warn('[24/7 MUSIC] Track startup hung >30s; resetting player state...');
         this.isStarting = false;
         this.startingSince = 0;
         this._intentionalStop = false;
@@ -694,7 +710,7 @@ class GuildQueue {
 
       if (status === AudioPlayerStatus.Buffering) {
         this.bufferingCount = (this.bufferingCount || 0) + 1;
-        if (this.bufferingCount >= 3) {
+        if (this.bufferingCount >= 2) {
           this.bufferingCount = 0;
           this.player.stop();
         }
@@ -705,18 +721,18 @@ class GuildQueue {
       if (status === AudioPlayerStatus.Playing) {
         if (this.preparedRadio && Date.now() - this.preparedRadio.created > 15 * 60 * 1000) this.clearPreparedRadio();
         const currentDuration = this.player.state.resource?.playbackDuration || 0;
-        if (currentDuration >= 12000) {
-          this.primeRadio();
+        if (currentDuration >= 3500) {
+          this.primeNextMusic();
         }
-        if (currentDuration >= 4000) {
+        if (currentDuration >= 3000) {
           this.failureCount = 0;
           this.retryAt = 0;
           this.zeroDurationTicks = 0;
         }
         if (currentDuration === 0) {
           this.zeroDurationTicks = (this.zeroDurationTicks || 0) + 1;
-          if (this.zeroDurationTicks >= 4) {
-            console.warn('[24/7 MUSIC] Zero audio frames delivered for 20s; advancing to fresh track...');
+          if (this.zeroDurationTicks >= 2) {
+            console.warn('[24/7 MUSIC] Zero audio frames delivered for 6s; advancing to fresh track...');
             this.zeroDurationTicks = 0;
             this.trackFailed = true;
             this.player.stop(true);
@@ -727,7 +743,7 @@ class GuildQueue {
         }
         if (currentDuration > 0 && currentDuration === this.lastPlaybackDuration) {
           this.stagnantCount = (this.stagnantCount || 0) + 1;
-          if (this.stagnantCount >= 3) {
+          if (this.stagnantCount >= 2) {
             this.stagnantCount = 0;
             this.lastPlaybackDuration = 0;
             this.player.stop();
@@ -761,13 +777,13 @@ class GuildQueue {
           this.clearPreparedRadio();
         }
         const playedTooShort = this.trackStartTime && (Date.now() - this.trackStartTime < 4000);
-        if (this.trackFailed || playedTooShort) {
+        if (!this.skipOnce && (this.trackFailed || playedTooShort)) {
           this.failureCount = Math.min(10, (this.failureCount || 0) + 1);
           const delayMs = this.currentTrack.isAutoDj
             ? Math.min(2500, 400 * Math.min(this.failureCount, 5))
             : Math.min(6000, 1000 * 2 ** Math.min(this.failureCount - 1, 3));
           this.retryAt = Date.now() + delayMs;
-          await new Promise(r => setTimeout(r, Math.min(delayMs, 1500)));
+          await new Promise(r => setTimeout(r, Math.min(delayMs, 800)));
           if (this.closed || this.networkIdle) return;
         }
         if (this.loopMode === 'song' && !this.skipOnce && !this.trackFailed) {
@@ -940,7 +956,7 @@ class GuildQueue {
       console.log('[MUSIC_PLAYING]', this.guild.id, this.voiceChannel.name, track.source || 'youtube', track.title);
       this.lastProgressRenderedSec = 0;
       this.lastManualUiAt = Date.now();
-      await this.sendOrUpdatePlayerMessage();
+      this.sendOrUpdatePlayerMessage().catch(() => {});
       return track;
     } catch (error) {
       if (operation === this.operation) {
@@ -1529,10 +1545,22 @@ class GuildQueue {
       });
     }
 
+    this.prefetchUpcomingTts(2);
     if (!this.isSpeakingTts) {
       this.beginTtsSessionAndSpeak().catch(e => console.warn('[TTS PROCESS]', e.message));
     }
     return { ok: true, position: this.ttsQueue.length, segmentsCount: segments.length };
+  }
+
+  prefetchUpcomingTts(limit = 2) {
+    if (this.closed || !this.ttsQueue.length) return;
+    const count = Math.min(limit, this.ttsQueue.length);
+    for (let i = 0; i < count; i++) {
+      const seg = this.ttsQueue[i];
+      if (seg?.spokenText) {
+        ttsEngine.prefetchTtsAudio(seg.spokenText, seg.voiceKey || this.ttsVoice, seg.lang || null);
+      }
+    }
   }
 
   async beginTtsSessionAndSpeak() {
@@ -1575,7 +1603,7 @@ class GuildQueue {
       ++this.operation;
       this.isStarting = false;
       this.ttsPlayerPlaying = false;
-      this.clearPreparedRadio();
+      this.preparedRadio?.source?.close();
       this.source?.close();
       this.source = null;
       this.currentResource = null;
@@ -1594,17 +1622,25 @@ class GuildQueue {
     if (this.closed) return;
 
     if (this.ttsQueue.length > 0) {
+      this.prefetchUpcomingTts(2);
       const gen = this.ttsGeneration;
       setTimeout(() => {
         if (!this.closed && this.isSpeakingTts && !this.ttsPlayerPlaying && gen === this.ttsGeneration && this.ttsQueue.length > 0) {
           this.processNextTts({ gen }).catch(e => console.warn('[TTS NEXT]', e.message));
         }
-      }, 150);
+      }, 15);
       return;
     }
 
     if (this.ttsResumeTimer) clearTimeout(this.ttsResumeTimer);
     if (this.ttsPausedSnapshot?.shouldResumeMusic) {
+      // Pre-warm resume stream during the 1s post-TTS silence so music restarts immediately at 1000ms
+      const warmTarget = this.ttsPausedSnapshot.track || this.songs[0] || null;
+      if (warmTarget) {
+        sources.warmTrackUrl(warmTarget).catch(() => {});
+      } else if (this.autoplay) {
+        this.primeRadio();
+      }
       this.ttsResumeTimer = setTimeout(() => {
         this.ttsResumeTimer = null;
         this.resumeMusicAfterTts();
@@ -1651,6 +1687,7 @@ class GuildQueue {
       if (this.ttsQueue.length > 0) return this.processNextTts({ gen, prePauseStartedAt });
       return this.finishTtsUtterance();
     }
+    this.prefetchUpcomingTts(2);
 
     let src = null;
     try {
@@ -1778,6 +1815,7 @@ async function enqueueQueryTracks(guild, voiceChannel, user, query) {
     const rest = tracks.slice(1);
     if (rest.length) {
       queue.songs.push(...rest);
+      sources.warmTrackUrl(rest[0]).catch(() => {});
     }
     queue.savePendingQueue();
     await queue.playTrack(first);
@@ -1801,6 +1839,9 @@ ${starEmoji} Now playing **${first.title}** in <#${voiceChannel.id}>!${skippedNo
 
   queue.songs.push(...tracks);
   queue.savePendingQueue();
+  if (queue.songs[0]) {
+    sources.warmTrackUrl(queue.songs[0]).catch(() => {});
+  }
   await queue.sendOrUpdatePlayerMessage();
   if (resolved.playlistTitle || tracks.length > 1) {
     return {

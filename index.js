@@ -45,7 +45,7 @@ const {
   saveGuildMusicState,
   DEFAULT_VOLUME_PCT,
 } = require('./musicManager');
-const { resolveBotReplyTrigger, isAiChatChannel } = require('./botSafety');
+const { resolveBotReplyTrigger, isAiChatChannel, withTimeout } = require('./botSafety');
 const { allow: allowChatCooldown } = require('./chatCooldown');
 const { moderateProtectedAbuse } = require('./respectModeration');
 const { hasLeadershipTaunt, detectBrutalRoastMode } = require('./respectRules');
@@ -372,6 +372,7 @@ client.once(Events.ClientReady, async (readyClient) => {
       if (added) console.log(`[PUBLIC PULSE] Seeded ${added} recent public chat messages.`);
     }).catch(() => {});
     // Delay heavy full yt-dlp catalog sync by 35s so 24/7 voice & first track get full CPU priority on startup
+    setTimeout(() => ttsEngine.warmTtsEngine(), 4000).unref();
     setTimeout(() => refreshYouTubeBackground().catch(() => {}), 35 * 1000).unref();
 
     setInterval(() => syncGuildRoster(guild).catch(() => {}), 15 * 60 * 1000).unref();
@@ -1074,11 +1075,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
             const rosterCtx = buildRosterAndServerContext(question, mentionIds);
             const targetIds = [...new Set([...mentionIds, ...(rosterCtx.matchedIds || [])])];
 
+            const needsExtCap = /\b(?:mc|minecraft|server|play|online|ip|port|yt|youtube|stream|video|subs?|instagram|insta|reel|followers)\b/i.test(question) ? 2200 : 1000;
             const [ytCtx, techCtx, channelFlow, photoAsset] = await Promise.all([
-              buildYouTubePromptContext(question),
-              buildTechKnowledgeContext(question, guild, rosterCtx.hasMemberMatch),
+              withTimeout(buildYouTubePromptContext(question), needsExtCap, ''),
+              withTimeout(buildTechKnowledgeContext(question, guild, rosterCtx.hasMemberMatch), needsExtCap, { contextText: '', mcCard: null }),
               getRecentChannelContext(interaction.channel, interaction.channelId),
-              resolveMemberPhotoAsset(question, rosterCtx.photoTargetIds, guild, rosterCtx.memberMap, interaction.user, null, interaction.channelId),
+              withTimeout(resolveMemberPhotoAsset(question, rosterCtx.photoTargetIds, guild, rosterCtx.memberMap, interaction.user, null, interaction.channelId), needsExtCap, null),
             ]);
 
             const isBrutalRoast = detectBrutalRoastMode(interaction.user.id, question, false);
