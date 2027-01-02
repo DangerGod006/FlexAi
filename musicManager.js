@@ -928,7 +928,7 @@ class GuildQueue {
       this.trackStartTime = Date.now();
       stage = 'player-playing';
       this.player.play(resource);
-      await entersState(this.player, AudioPlayerStatus.Playing, 28000);
+      await entersState(this.player, AudioPlayerStatus.Playing, 35000);
       if (operation !== this.operation || this.closed) return;
       this.retryAt = 0;
       if (this.pendingSkip) {

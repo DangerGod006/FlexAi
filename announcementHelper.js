@@ -1,6 +1,13 @@
 'use strict';
 
-const { ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionsBitField } = require('discord.js');
+const {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  PermissionsBitField,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
+} = require('discord.js');
 const { FOUNDER_ID, VAULT_OWNER_ID } = require('./respectRules');
 const { redact } = require('./botSafety');
 const {
@@ -22,6 +29,57 @@ const GUILD_CHANNEL_PRESETS = {
   bulletin_board: '1553636643112624128',
   staff_notice: '1451581651472875681',
   maintenance: '1553633669703274556',
+};
+
+const ANNOUNCEMENT_STYLES = {
+  auto_hype: {
+    key: 'auto_hype',
+    label: '🔥 Event / Tournament Hype',
+    shortDesc: 'High-energy event card with spotlight pills, details & CTA',
+    instruction: 'Style = EVENT / TOURNAMENT HYPE: `# :fx_crown: **TITLE**`, sharp `> **hook**`, dual highlight `` `pill` `` badges, `━━━━━━━━━━━━━━━━━━━━━━`, structured `### :fx_fire: **DETAILS**` / `### :fx_trophy: **PRIZES / RULES**` quote cards, bold CTA footer. Compact under ~1350 chars.',
+  },
+  minimal_pro: {
+    key: 'minimal_pro',
+    label: '⚡ Clean Minimal Pro',
+    shortDesc: 'Ultra-crisp, zero-clutter sleek studio card',
+    instruction: 'Style = CLEAN MINIMAL PRO: Ultra-concise, modern executive Discord card (max ~750 chars). Only `## :fx_bolt: **TITLE**`, one sharp `> summary` line, 3–5 scannable `• **Key:** Value` bullets, clear link/CTA. Zero filler fluff!',
+  },
+  giveaway_drop: {
+    key: 'giveaway_drop',
+    label: '🎁 Giveaway / Prize Drop',
+    shortDesc: 'Exciting prize spotlight with entry rules & timer hype',
+    instruction: 'Style = GIVEAWAY / PRIZE DROP: `# :giveway: **GIVEAWAY TITLE**`, spotlight `> **WIN ...**`, prominent `### :fx_money: **REWARDS**` & `### :fx_check: **HOW TO ENTER**` steps, punchy countdown/closing hook.',
+  },
+  patch_update: {
+    key: 'patch_update',
+    label: '🚀 Server Update / Changelog',
+    shortDesc: 'Organized Added / Improved / Fixed dev release notes',
+    instruction: 'Style = SERVER UPDATE / CHANGELOG: `# :fx_rocket: **UPDATE TITLE**`, quick intro line, crisp sections (`### :fx_sparkles: **WHAT IS NEW**`, `### :fx_gear: **FIXES & BALANCE**`), clean pill tags (`` `v1.x` `` / IPs in ``` blocks) so players read in 5 seconds.',
+  },
+  urgent_notice: {
+    key: 'urgent_notice',
+    label: '🚨 Urgent / Maintenance Alert',
+    shortDesc: 'High-visibility serious notice with status & ETA',
+    instruction: 'Style = URGENT / MAINTENANCE NOTICE: `# :fx_siren: **IMPORTANT NOTICE**`, spotlight `> **Clear summary of issue / action**`, concise `• **Status:**` / `• **Impact:**` / `• **Expected Time:**` bullets, calm reassurance CTA.',
+  },
+  ad_promo: {
+    key: 'ad_promo',
+    label: '📢 Ad / Promo Hook',
+    shortDesc: 'Punchy marketing pitch built for clicks & joins',
+    instruction: 'Style = AD / PROMO HOOK: Scroll-stopping first line, bold USP highlights (`` `Lag-Free` `` :fx_bolt: `` `Custom Mechanics` ``), ultra-tempting feature bullets, crisp clickable invite/join callout.',
+  },
+  recreate_ref: {
+    key: 'recreate_ref',
+    label: '✨ Recreate Fresh From Reference',
+    shortDesc: 'Rebuilds text/image reference into a 10x better original card',
+    instruction: 'Style = RECREATE FRESH FROM REFERENCE: Treat the provided draft AND/OR attached reference screenshot as inspiration only — keep ALL factual numbers, dates, prizes, links, and rules intact, while completely upgrading the hook, layout rhythm, custom emojis, and punchiness so it hits 10x harder!',
+  },
+  format_only: {
+    key: 'format_only',
+    label: '🪄 Keep Exact Text + Custom Emojis',
+    shortDesc: 'Preserves original wording while upgrading emojis & pings',
+    instruction: 'Keep exact user wording intact and upgrade emojis/formatting cleanly.',
+  },
 };
 
 // Standard Unicode emoji -> preferred verified Flex AI / VaultOp custom emoji keys
@@ -286,44 +344,52 @@ function splitAnnouncementMessages(text, maxLen = 1950) {
   return chunks.map(c => `${c.trim()}${pingFooter}`);
 }
 
-async function polishAnnouncementWithGemini(draftText, { guild, client, titleHint = '', pingMode = 'spoiler_everyone' } = {}) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || !apiKey.trim()) {
+async function polishAnnouncementWithGemini(draftText, {
+  guild,
+  client,
+  titleHint = '',
+  pingMode = 'spoiler_everyone',
+  styleKey = 'auto_hype',
+  tweakNote = '',
+  referenceParts = [],
+  previousOutput = '',
+} = {}) {
+  const chosenStyle = ANNOUNCEMENT_STYLES[styleKey] || ANNOUNCEMENT_STYLES.auto_hype;
+  if (chosenStyle.key === 'format_only' && draftText && !tweakNote) {
     return prepareAnnouncementText(draftText, guild, client, { pingMode });
   }
 
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || !apiKey.trim()) {
+    return prepareAnnouncementText(draftText || previousOutput, guild, client, { pingMode });
+  }
+
+  const hasRefImg = Array.isArray(referenceParts) && referenceParts.length > 0;
   const prompt = [
-    'Rewrite and upgrade this Discord server announcement/advertisement into an ultra-clean, high-impact, scannable VaultOp\'s Glacier announcement.',
-    'STRICT STYLE RULES:',
-    '1. Match this clean layout structure:',
-    '   # :fx_crown: **TITLE IN CAPS**',
-    '   > **One sharp hook line.**',
-    '   > **One concise description line.**',
-    '   `Key Highlight` :giveway: `Bonus Highlight`',
-    '   ━━━━━━━━━━━━━━━━━━━━━━',
-    '   ### :fx_fire: **EVENT DETAILS**',
-    '   > :fx_arcade: **Label:** Value',
-    '   ...',
-    '   (Sections like EVENT DETAILS, EVENT RULES, PRIZES, HOW TO JOIN as needed)',
-    '2. **KEEP IT CONCISE & EASY TO UNDERSTAND:** Compact, scannable, under ~1400 characters total so it stays in 1 single message. Keep EVERY important fact, prize number (e.g. ₹1,000), schedule, rule, IP, and Discord invite URL verbatim — NEVER alter numbers, links, or rules!',
-    '3. **ZERO STANDARD EMOJIS:** NEVER use normal Unicode emojis like 🔥 🏆 ⚔️ 🎉 👉 💰 📅. ONLY use these verified custom bare tokens: :fx_crown: :fx_fire: :fx_trophy: :fx_medal: :fx_money: :fx_arcade: :fx_clock: :fx_rocket: :fx_bell: :fx_warn: :fx_check: :fx_cross: :fx_bolt: :fx_sparkles: :fx_gem: :fx_100: :fx_target: :fx_snow: :fx_bot: :fx_music: :giveway: :bluetick: :yellow_arrow: :mc: :discord: :support:.',
-    '4. **NO SLANTED ITALICS:** Do NOT wrap words in `*italics*` or `_italics_` (only bold `**...**`, `` `pills` ``, `> ` quotes, `# ` / `### ` headings).',
+    'Rewrite, recreate, or upgrade this Discord server announcement/advertisement into an ultra-clean, high-impact, scannable VaultOp\'s Glacier announcement.',
+    `ACTIVE VARIETY / STYLE PRESET (${chosenStyle.label}):`,
+    chosenStyle.instruction,
+    'STRICT STYLE & ACCURACY RULES:',
+    '1. **ZERO STANDARD EMOJIS:** NEVER output normal Unicode emojis like 🔥 🏆 ⚔️ 🎉 👉 💰 📅. ONLY use these verified bare custom tokens: :fx_crown: :fx_fire: :fx_trophy: :fx_medal: :fx_money: :fx_arcade: :fx_clock: :fx_rocket: :fx_bell: :fx_warn: :fx_siren: :fx_check: :fx_cross: :fx_bolt: :fx_sparkles: :fx_gem: :fx_100: :fx_target: :fx_snow: :fx_bot: :fx_music: :giveway: :bluetick: :yellow_arrow: :mc: :discord: :support:.',
+    '2. **NO SLANTED ITALICS:** Do NOT use `*italics*` or `_italics_` anywhere (use `**bold**`, `` `pills` ``, `> ` quotes, `# ` / `### ` headings, and ``` copy blocks for IPs/codes).',
+    '3. **PRESERVE FACTS:** Keep EVERY factual prize number, date, timing, rule, MC IP, and Discord invite URL verbatim — NEVER invent or change factual links or prize amounts unless explicitly asked inside MODIFICATION INSTRUCTIONS!',
+    hasRefImg ? '4. **IMAGE REFERENCE ATTACHED:** Carefully inspect the attached reference image/screenshot! Extract its key text, theme, layout ideas, prizes, and details, then recreate/adapt them cleanly into this VaultOp announcement style.' : '',
     pingMode === 'none'
       ? '5. Do NOT include @everyone.'
-      : `5. End with ${pingMode === 'everyone' ? '@everyone' : '||@everyone||'}.`,
+      : `5. End cleanly with ${pingMode === 'everyone' ? '@everyone' : '||@everyone||'}.`,
     titleHint ? `Requested Title Hint: ${titleHint}` : '',
-    '',
-    'RAW ANNOUNCEMENT / DRAFT TO UPGRADE:',
-    redact(draftText).slice(0, 3200),
-  ].filter(Boolean).join('\n');
+    tweakNote ? `CRITICAL MODIFICATION / IMPROVEMENT INSTRUCTIONS FROM USER (APPLY THESE!): ${tweakNote}` : '',
+    previousOutput ? `PREVIOUS DRAFT BEING REFINED:\n${redact(previousOutput).slice(0, 2000)}` : '',
+    draftText ? `RAW REFERENCE / SOURCE NOTES:\n${redact(draftText).slice(0, 3200)}` : (hasRefImg ? 'No text typed — read and recreate directly from the attached reference image!' : ''),
+  ].filter(Boolean).join('\n\n');
 
   const models = [...new Set(['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', process.env.GEMINI_MODEL].filter(Boolean))];
   for (const model of models) {
     let timer;
     try {
       const controller = new AbortController();
-      timer = setTimeout(() => controller.abort(), 20000);
-      const genCfg = { temperature: 0.45, maxOutputTokens: 1200 };
+      timer = setTimeout(() => controller.abort(), 24000);
+      const genCfg = { temperature: tweakNote || chosenStyle.key === 'recreate_ref' ? 0.65 : 0.5, maxOutputTokens: 1400 };
       if (/^gemini-3(?:\.\d+)?-flash(?:-preview)?$/i.test(model)) {
         genCfg.thinkingConfig = { thinkingLevel: 'minimal' };
       }
@@ -331,7 +397,7 @@ async function polishAnnouncementWithGemini(draftText, { guild, client, titleHin
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          contents: [{ role: 'user', parts: [{ text: prompt }, ...(hasRefImg ? referenceParts : [])] }],
           generationConfig: genCfg,
         }),
         signal: controller.signal,
@@ -348,7 +414,7 @@ async function polishAnnouncementWithGemini(draftText, { guild, client, titleHin
       clearTimeout(timer);
     }
   }
-  return prepareAnnouncementText(draftText, guild, client, { pingMode });
+  return prepareAnnouncementText(draftText || previousOutput || 'Announcement ready.', guild, client, { pingMode });
 }
 
 async function publishAnnouncement({ guild, actorMember, actorUser, channels, content, files = [] }) {
@@ -394,18 +460,44 @@ async function publishAnnouncement({ guild, actorMember, actorUser, channels, co
   return { posted, errors };
 }
 
-function buildPreviewComponents(pendingId, canPost = true) {
-  const row = new ActionRowBuilder();
+function buildPreviewComponents(pendingId, canPost = true, currentStyle = 'auto_hype') {
+  const row1 = new ActionRowBuilder();
   if (canPost) {
-    row.addComponents(
+    row1.addComponents(
       new ButtonBuilder().setCustomId(`ann_post:${pendingId}`).setLabel('Post Announcement').setEmoji('🚀').setStyle(ButtonStyle.Success),
-      new ButtonBuilder().setCustomId(`ann_repolish:${pendingId}`).setLabel('Re-Polish AI').setEmoji('✨').setStyle(ButtonStyle.Primary),
     );
   }
-  row.addComponents(
-    new ButtonBuilder().setCustomId(`ann_cancel:${pendingId}`).setLabel('Cancel').setEmoji('❌').setStyle(ButtonStyle.Secondary)
+  row1.addComponents(
+    new ButtonBuilder().setCustomId(`ann_modify:${pendingId}`).setLabel('Modify / Make Better').setEmoji('✏️').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`ann_repolish:${pendingId}`).setLabel('Recreate').setEmoji('🔄').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(`ann_cancel:${pendingId}`).setLabel('Cancel').setEmoji('❌').setStyle(ButtonStyle.Danger)
   );
-  return [row];
+
+  const select = new StringSelectMenuBuilder()
+    .setCustomId(`ann_style:${pendingId}`)
+    .setPlaceholder(`🎛️ Switch Style Variety (${ANNOUNCEMENT_STYLES[currentStyle]?.label || 'Auto'})`);
+
+  for (const s of Object.values(ANNOUNCEMENT_STYLES)) {
+    select.addOptions(
+      new StringSelectMenuOptionBuilder()
+        .setLabel(s.label.slice(0, 95))
+        .setValue(s.key)
+        .setDescription(s.shortDesc.slice(0, 95))
+        .setDefault(s.key === currentStyle)
+    );
+  }
+
+  return [row1, new ActionRowBuilder().addComponents(select)];
+}
+
+function buildDmProxyPreviewComponents(dmPendingId) {
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`dm_proxy_send:${dmPendingId}`).setLabel('Send Reply Now').setEmoji('📤').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`dm_proxy_edit:${dmPendingId}`).setLabel('Modify / Improve').setEmoji('✏️').setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId(`dm_proxy_cancel:${dmPendingId}`).setLabel('Cancel').setEmoji('❌').setStyle(ButtonStyle.Danger)
+    ),
+  ];
 }
 
 function buildUndoComponent(undoId) {
@@ -421,6 +513,7 @@ module.exports = {
   AUTHORIZED_DM_USERS,
   ANNOUNCER_USER_IDS,
   GUILD_CHANNEL_PRESETS,
+  ANNOUNCEMENT_STYLES,
   canAnnounce,
   resolveTargetChannels,
   prepareAnnouncementText,
@@ -431,5 +524,6 @@ module.exports = {
   getPendingRecord,
   deletePendingRecord,
   buildPreviewComponents,
+  buildDmProxyPreviewComponents,
   buildUndoComponent,
 };

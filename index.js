@@ -95,6 +95,8 @@ const {
   buildServerStatsResponse,
   hasChannelPerm,
   handleTaskButtonInteraction,
+  handleTaskSelectInteraction,
+  handleTaskModalInteraction,
 } = require('./discordTasks');
 
 const client = new Client({
@@ -243,7 +245,9 @@ async function runAnnouncementPrepare({
   target = 'both',
   rawDraft = '',
   titleHint = '',
-  mode = 'ai_polish',
+  style = 'auto_hype',
+  instructions = '',
+  referenceParts = [],
   ping = 'spoiler_everyone',
   preview = true,
   files = [],
@@ -255,12 +259,21 @@ async function runAnnouncementPrepare({
   }
 
   let draft = String(rawDraft || '').trim();
-  if (titleHint && !/^#{1,3}\s/m.test(draft)) {
+  if (titleHint && draft && !/^#{1,3}\s/m.test(draft)) {
     draft = `# :fx_crown: **${titleHint}**\n\n${draft}`;
   }
-  const formatted = mode === 'format_only'
+  const styleKey = ann.ANNOUNCEMENT_STYLES[style] ? style : (referenceParts.length ? 'recreate_ref' : 'auto_hype');
+  const formatted = (styleKey === 'format_only' && !instructions && !referenceParts.length)
     ? await ann.prepareAnnouncementText(draft, guild, cl, { pingMode: ping })
-    : await ann.polishAnnouncementWithGemini(draft, { guild, client: cl, titleHint, pingMode: ping });
+    : await ann.polishAnnouncementWithGemini(draft, {
+        guild,
+        client: cl,
+        titleHint,
+        pingMode: ping,
+        styleKey,
+        tweakNote: instructions,
+        referenceParts,
+      });
 
   if (preview) {
     const pid = ann.createPendingRecord({
@@ -270,13 +283,17 @@ async function runAnnouncementPrepare({
       channelIds: channels.map(c => c.id),
       content: formatted,
       rawDraft: draft,
+      titleHint,
+      styleKey,
       pingMode: ping,
+      referenceParts,
       files,
     });
     const targetLabel = channels.map(c => `<#${c.id}>`).join(' & ');
+    const styleBadge = ann.ANNOUNCEMENT_STYLES[styleKey]?.label || styleKey;
     return {
-      content: `**Announcement Preview** → ${targetLabel}\n\n${formatted.slice(0, 1750)}`,
-      components: ann.buildPreviewComponents(pid, true),
+      content: `**Announcement Preview** (${styleBadge}) → ${targetLabel}\n\n${formatted.slice(0, 1700)}`,
+      components: ann.buildPreviewComponents(pid, true, styleKey),
       files,
       allowedMentions: { parse: [] },
     };
@@ -636,28 +653,39 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         const target = interaction.options.getString('target', true);
         const rawMessage = interaction.options.getString('message') || '';
-        const mode = interaction.options.getString('mode') || 'ai_polish';
+        const refImgAtt = interaction.options.getAttachment('reference_image');
+        const styleOpt = interaction.options.getString('style') || (refImgAtt ? 'recreate_ref' : 'auto_hype');
+        const instructions = interaction.options.getString('instructions') || '';
         const ping = interaction.options.getString('ping') || 'spoiler_everyone';
         const previewOpt = interaction.options.getBoolean('preview');
         const preview = previewOpt === null ? true : previewOpt;
         const imgAtt = interaction.options.getAttachment('image');
         const files = imgAtt?.url ? [{ attachment: imgAtt.url, name: imgAtt.name || 'banner.png' }] : [];
 
-        if (!rawMessage.trim()) {
+        let referenceParts = [];
+        if (refImgAtt?.url) {
+          const refMm = await extractMultimodalPayload({ attachments: new Map([[refImgAtt.id || 'ref1', refImgAtt]]) }, null, '').catch(() => null);
+          if (refMm?.inlineParts?.length) {
+            referenceParts = refMm.inlineParts.filter(p => p?.inlineData?.mimeType?.startsWith('image/')).slice(0, 2);
+          }
+        }
+
+        if (!rawMessage.trim() && !referenceParts.length) {
           const cfgId = ann.createPendingRecord({
             type: 'modal_cfg',
             actorId: interaction.user.id,
             guildId: vaultGuild.id,
             target,
             channelIdFallback: inVaultGuild ? interaction.channelId : null,
-            mode,
+            style: styleOpt,
+            instructions,
             ping,
             preview,
             files,
           });
           const modal = new ModalBuilder()
             .setCustomId(`announce_modal:${cfgId}`)
-            .setTitle('Flex AI Announcement Composer');
+            .setTitle('Flex AI Announcement Studio');
           const titleInput = new TextInputBuilder()
             .setCustomId('ann_title')
             .setLabel('Title (Optional — leave blank if in text)')
@@ -666,11 +694,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
             .setMaxLength(120);
           const bodyInput = new TextInputBuilder()
             .setCustomId('ann_body')
-            .setLabel('Paste Draft / Event Details (Multi-line)')
+            .setLabel('Paste Draft / Reference Details (Multi-line)')
             .setStyle(TextInputStyle.Paragraph)
             .setRequired(true)
             .setMaxLength(3000)
-            .setPlaceholder('Paste your full event/ad text here... Normal emojis auto-upgrade to animated Flex AI emojis!');
+            .setPlaceholder('Paste event details, announcement draft, or changes you want — AI upgrades style & custom emojis!');
           modal.addComponents(
             new ActionRowBuilder().addComponents(titleInput),
             new ActionRowBuilder().addComponents(bodyInput)
@@ -687,7 +715,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
           fallbackCh: inVaultGuild ? interaction.channel : null,
           target,
           rawDraft: rawMessage,
-          mode,
+          style: styleOpt,
+          instructions,
+          referenceParts,
           ping,
           preview,
           files,
@@ -1254,6 +1284,51 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return;
       }
 
+      if (commandName === 'reply') {
+        const msgContext = interaction.options.getString('message', true);
+        const tone = interaction.options.getString('tone') || 'hinglish_homie';
+        const direction = interaction.options.getString('instruction') || '';
+        const sendInChat = Boolean(interaction.options.getBoolean('send_in_chat'));
+
+        await interaction.deferReply({ flags: sendInChat ? undefined : MessageFlags.Ephemeral }).catch(() => {});
+        const tonePrompts = {
+          hinglish_homie: 'Crisp, confident, natural Hinglish Discord homie vibe (like DANGERxDEV). Zero cringe, zero *italics*, zero `>` bars.',
+          short_crisp: 'Ultra-short punchy 1-line reply (under 15 words).',
+          savage_witty: 'Sharp, hilarious, ruthless witty comeback (clean & hard-hitting).',
+          warm_friendly: 'Warm, affectionate, genuine friendly reply.',
+          professional: 'Polite, respectful, clear staff/leader response.',
+          clean_english: 'Natural fluent everyday English reply.',
+        };
+        const callerName = member?.displayName || interaction.user.globalName || interaction.user.username;
+        const promptForReply = [
+          `[PERSONAL / DM REPLY ON BEHALF OF ${callerName}]:`,
+          `Other person's message / context: "${msgContext}"`,
+          direction ? `Exact user instruction: "${direction}"` : '',
+          `Required Tone: ${tonePrompts[tone] || tonePrompts.hinglish_homie}`,
+          'Output ONLY the exact ready-to-send reply text with ZERO explanation, ZERO quotes around it, and ZERO filler intro!',
+        ].filter(Boolean).join('\n');
+
+        const { text: crafted } = await callGemini(
+          promptForReply,
+          interaction.channelId || interaction.user.id,
+          { id: interaction.user.id, username: interaction.user.username, displayName: callerName },
+          userMemory.getMemoryPromptContext(interaction.user.id),
+          'Personal Reply User',
+          false,
+          [],
+          false,
+          guild,
+          client
+        );
+        const cleanReply = (crafted || 'Abhi network busy hai — ek second me retry karo.').replace(/^["']|["']$/g, '').trim();
+        if (sendInChat) {
+          return interaction.editReply({ content: cleanReply.slice(0, 1950), allowedMentions: { parse: ['users'] } }).catch(() => {});
+        }
+        return interaction.editReply({
+          content: `💬 **Ready Reply** (copy & paste, or rerun with \`send_in_chat: true\` to post directly here):\n\`\`\`${cleanReply.replace(/```/g, "'''").slice(0, 1800)}\`\`\``,
+        }).catch(() => {});
+      }
+
       if (commandName === 'qr') {
         const txt = interaction.options.getString('text', true);
         await interaction.deferReply().catch(() => {});
@@ -1441,6 +1516,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     // --- B2. MODAL SUBMISSIONS ---
+    if (interaction.isModalSubmit()) {
+      const vaultGuildFallback = client.guilds.cache.get(ALLOWED_GUILD_ID) || null;
+      if (await handleTaskModalInteraction(interaction, vaultGuildFallback)) return;
+    }
+
     if (interaction.isModalSubmit() && interaction.customId.startsWith('announce_modal:')) {
       const cfgId = interaction.customId.split(':')[1];
       const cfg = ann.getPendingRecord(cfgId);
@@ -1466,7 +1546,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         target: cfg.target,
         rawDraft: bodyVal,
         titleHint: titleVal,
-        mode: cfg.mode,
+        style: cfg.style || 'auto_hype',
+        instructions: cfg.instructions || '',
         ping: cfg.ping,
         preview: cfg.preview,
         files: cfg.files || [],
@@ -1588,6 +1669,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     // --- D. SELECT MENU INTERACTIONS ---
+    if (interaction.isStringSelectMenu()) {
+      const vaultGuildFallback = client.guilds.cache.get(ALLOWED_GUILD_ID) || null;
+      if (await handleTaskSelectInteraction(interaction, vaultGuildFallback)) return;
+    }
+
     if (interaction.isStringSelectMenu() && interaction.customId === 'music_player_options') {
       const { values, guild } = interaction;
       if (!guild || guild.id !== ALLOWED_GUILD_ID) {

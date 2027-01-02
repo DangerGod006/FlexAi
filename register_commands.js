@@ -232,7 +232,7 @@ const universalAppCommands = [
 
   new SlashCommandBuilder()
     .setName('announce')
-    .setDescription('📣 Craft, auto-emoji & post clean announcements to #announcements / #advertisement (DM & Server)')
+    .setDescription('📣 AI Announcement Studio — styles, reference image recreate, modify & custom emojis (DM & Server)')
     .addStringOption(o =>
       o.setName('target')
         .setDescription('Where should Flex AI post this announcement?')
@@ -248,17 +248,38 @@ const universalAppCommands = [
         .setRequired(true)
     )
     .addStringOption(o =>
-      o.setName('message')
-        .setDescription('Paste text here (or leave blank to open multi-line composer popup!)')
+      o.setName('style')
+        .setDescription('Choose announcement layout & vibe variety')
+        .addChoices(
+          { name: '🔥 Event / Tournament Hype (Recommended)', value: 'auto_hype' },
+          { name: '⚡ Clean Minimal Pro (Short & Sleek)', value: 'minimal_pro' },
+          { name: '🎁 Giveaway / Prize Drop', value: 'giveaway_drop' },
+          { name: '🚀 Server Update / Changelog', value: 'patch_update' },
+          { name: '🚨 Urgent / Maintenance Notice', value: 'urgent_notice' },
+          { name: '📢 Ad / Promo Hook', value: 'ad_promo' },
+          { name: '✨ Recreate Fresh From Reference', value: 'recreate_ref' },
+          { name: '🪄 Keep Exact Text + Upgrade Custom Emojis', value: 'format_only' }
+        )
         .setRequired(false)
     )
     .addStringOption(o =>
-      o.setName('mode')
-        .setDescription('How should Flex AI style emojis & layout?')
-        .addChoices(
-          { name: 'AI Polish + Animated Custom Emojis (Recommended)', value: 'ai_polish' },
-          { name: 'Keep Exact Text + Upgrade All Emojis', value: 'format_only' }
-        )
+      o.setName('message')
+        .setDescription('Reference/draft text (or leave blank for multi-line popup / image reference only)')
+        .setRequired(false)
+    )
+    .addStringOption(o =>
+      o.setName('instructions')
+        .setDescription('Modify/tweak instructions (e.g. "keep shorter, change prize to 500, more hype")')
+        .setRequired(false)
+    )
+    .addAttachmentOption(o =>
+      o.setName('reference_image')
+        .setDescription('Reference screenshot/design image — AI reads & recreates/modifies it for you!')
+        .setRequired(false)
+    )
+    .addAttachmentOption(o =>
+      o.setName('image')
+        .setDescription('Optional event banner/poster image to attach to the posted announcement')
         .setRequired(false)
     )
     .addStringOption(o =>
@@ -273,12 +294,39 @@ const universalAppCommands = [
     )
     .addBooleanOption(o =>
       o.setName('preview')
-        .setDescription('Show preview with Post/Re-Polish buttons first? (Default: true)')
+        .setDescription('Show interactive Preview with Modify/Style-Switch buttons first? (Default: true)')
+        .setRequired(false)
+    ),
+
+  new SlashCommandBuilder()
+    .setName('reply')
+    .setDescription('💬 Draft or send a reply in Personal DMs, Group DMs, or Server on your behalf')
+    .addStringOption(o =>
+      o.setName('message')
+        .setDescription('What they said OR what you want to reply about')
+        .setRequired(true)
+    )
+    .addStringOption(o =>
+      o.setName('tone')
+        .setDescription('Vibe / tone for your reply')
+        .addChoices(
+          { name: '🔥 Natural Hinglish Homie (DANGER Vibe)', value: 'hinglish_homie' },
+          { name: '⚡ Short & Crisp 1-Liner', value: 'short_crisp' },
+          { name: '💀 Savage / Witty Comeback', value: 'savage_witty' },
+          { name: '💙 Warm / Sweet / Friendly', value: 'warm_friendly' },
+          { name: '🛡️ Professional / Respectful Staff', value: 'professional' },
+          { name: '💬 Clean Natural English', value: 'clean_english' }
+        )
         .setRequired(false)
     )
-    .addAttachmentOption(o =>
-      o.setName('image')
-        .setDescription('Optional event banner/poster image to attach')
+    .addStringOption(o =>
+      o.setName('instruction')
+        .setDescription('Exact direction (e.g. "politely decline", "say 9pm tonight", "roast playfully")')
+        .setRequired(false)
+    )
+    .addBooleanOption(o =>
+      o.setName('send_in_chat')
+        .setDescription('Post reply directly into this DM/chat? (false = private draft preview for you first)')
         .setRequired(false)
     ),
 

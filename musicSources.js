@@ -106,9 +106,9 @@ function ytDlpArgs(allowPlaylist = false, playlistLimit = MAX_PLAYLIST_TRACKS) {
     '--ignore-config',
     '--no-warnings',
     '--no-progress',
-    '--socket-timeout', '8',
+    '--socket-timeout', '6',
     '--retries', '1',
-    '--fragment-retries', '2',
+    '--fragment-retries', '1',
     '--js-runtimes', 'node:' + process.execPath,
     allowPlaylist ? '--yes-playlist' : '--no-playlist',
     ...(allowPlaylist ? ['--playlist-end', String(playlistLimit)] : []),
@@ -173,7 +173,8 @@ function detectPlatformLabel(urlOrSource) {
   return 'YouTube';
 }
 
-function extractYtDlpJson(input, { allowPlaylist = false, playlistLimit = MAX_PLAYLIST_TRACKS } = {}) {
+function extractYtDlpJson(input, { allowPlaylist = false, playlistLimit = MAX_PLAYLIST_TRACKS, timeoutMs = null } = {}) {
+  const effectiveTimeout = timeoutMs || (allowPlaylist ? 28000 : 12000);
   return new Promise((resolve, reject) => {
     const p = spawn(resolveYtDlpPath(), [...ytDlpArgs(allowPlaylist, playlistLimit), '--flat-playlist', '--dump-single-json', input], {
       detached: process.platform !== 'win32',
@@ -190,7 +191,7 @@ function extractYtDlpJson(input, { allowPlaylist = false, playlistLimit = MAX_PL
     const timer = setTimeout(() => {
       stopChild(p);
       finish(Error('Music search timed out. Please retry.'));
-    }, 28000);
+    }, effectiveTimeout);
     p.stdout.on('data', b => {
       out += b;
       if (out.length > 12000000) {
@@ -522,13 +523,13 @@ async function resolveSaavnStreamUrl(encUrl) {
   if (!baseDecrypted) return null;
 
   let saw403OrBlock = false;
-  for (const suffix of ['_320.mp4', '_160.mp4', '_96.mp4']) {
+  for (const suffix of ['_320.mp4', '_96.mp4']) {
     const candidate = baseDecrypted.replace(/_(?:320|160|96)\.mp4$/i, suffix);
     if (!isSafePublicUrl(candidate)) continue;
     const check = await fetch(candidate, {
       method: 'GET',
       headers: { Range: 'bytes=0-255', 'User-Agent': UA, Referer: 'https://www.jiosaavn.com/' },
-      signal: AbortSignal.timeout(3500),
+      signal: AbortSignal.timeout(2200),
     }).catch(() => null);
     const ct = String(check?.headers?.get('content-type') || '').toLowerCase();
     if (check && (check.status === 200 || check.status === 206) && !ct.includes('text/html')) {
@@ -754,8 +755,8 @@ function scoreSoundCloudTrack(track, query) {
   return score;
 }
 
-async function searchSoundCloudFullTracks(query, limit = 5) {
-  const data = await extractYtDlpJson(`scsearch${limit}:${query}`).catch(() => null);
+async function searchSoundCloudFullTracks(query, limit = 5, timeoutMs = 9500) {
+  const data = await extractYtDlpJson(`scsearch${limit}:${query}`, { timeoutMs }).catch(() => null);
   const entries = (Array.isArray(data?.entries) ? data.entries : [data]).filter(Boolean);
   return entries
     .filter(x => {
@@ -1347,23 +1348,28 @@ function open(track) {
       return;
     }
 
-    const candidates = [];
-    if (track.source !== 'jiosaavn' && !isStudioRemixOrNiche(cleanQ) && !isSaavnBlocked()) {
-      const saavn = await resolveJioSaavnPlayableForQuery(cleanQ).catch(() => null);
-      if (saavn?.streamUrl) candidates.push({ kind: 'http', label: 'JIOSAAVN', title: saavn.title, url: saavn.streamUrl, headers: { Referer: 'https://www.jiosaavn.com/' } });
-    }
+    let saavnCand = null;
+    let scCands = [];
+    let audCand = null;
 
-    const scList = await searchSoundCloudFullTracks(cleanQ, 5).catch(() => []);
-    for (const sc of scList) {
-      if (track.url && sc.url === track.url) continue;
-      candidates.push({ kind: 'ytdlp', label: 'SOUNDCLOUD', title: sc.title, url: sc.url });
-      if (candidates.filter(c => c.kind === 'ytdlp').length >= 3) break;
-    }
+    let gatherTimer;
+    await Promise.race([
+      Promise.allSettled([
+        (track.source !== 'jiosaavn' && !isStudioRemixOrNiche(cleanQ) && !isSaavnBlocked())
+          ? resolveJioSaavnPlayableForQuery(cleanQ).then(s => { if (s?.streamUrl) saavnCand = { kind: 'http', label: 'JIOSAAVN', title: s.title, url: s.streamUrl, headers: { Referer: 'https://www.jiosaavn.com/' } }; }).catch(() => {})
+          : Promise.resolve(),
+        searchSoundCloudFullTracks(cleanQ, 4, 5200).then(list => {
+          scCands = list.filter(sc => !(track.url && sc.url === track.url)).slice(0, 3).map(sc => ({ kind: 'ytdlp', label: 'SOUNDCLOUD', title: sc.title, url: sc.url }));
+        }).catch(() => {}),
+        track.source === 'audius'
+          ? Promise.resolve()
+          : resolveAudiusPlayable(cleanQ).then(aud => { if (aud?.streamUrl) audCand = { kind: 'http', label: 'AUDIUS', title: aud.title, url: aud.streamUrl, headers: {} }; }).catch(() => {}),
+      ]),
+      new Promise(resolve => { gatherTimer = setTimeout(resolve, 5500); }),
+    ]);
+    clearTimeout(gatherTimer);
 
-    const aud = track.source === 'audius' ? null : await resolveAudiusPlayable(cleanQ).catch(() => null);
-    if (aud?.streamUrl) {
-      candidates.push({ kind: 'http', label: 'AUDIUS', title: aud.title, url: aud.streamUrl, headers: {} });
-    }
+    const candidates = [saavnCand, ...scCands, audCand].filter(Boolean);
 
     const runCandidateAt = (idx) => {
       if (stopped || totalPushedBytes >= 4096) return;

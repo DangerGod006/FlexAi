@@ -6,6 +6,9 @@ const {
   ButtonBuilder,
   ButtonStyle,
   MessageFlags,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } = require('discord.js');
 const { FOUNDER_ID, VAULT_OWNER_ID } = require('./respectRules');
 const { canControlMusic } = require('./musicPermissions');
@@ -15,6 +18,7 @@ const { fetchSongLyrics } = require('./techTools');
 const userMemory = require('./userMemory');
 const { fxEmoji } = require('./emojiHelper');
 const ann = require('./announcementHelper');
+const founderRadar = require('./founderRadar');
 
 const pendingDestructive = new Map();
 const recentUserBursts = new Map();
@@ -1045,10 +1049,11 @@ async function executeAiPlannedTask(message, task, effectiveGuild = null) {
         return { ok: false, text: '❌ Announcement access sirf **DANGERxDEV**, **Vault_OP**, **Zyren**, ya **Manage Messages / Admin** staff ke liye active hai!' };
       }
       let draft = String(task.content || task.message || '').trim();
-      if (!draft) {
-        return { ok: false, text: '❌ Announcement content empty hai — text/draft bhejo ya `/announce` use karo!' };
+      const referenceParts = Array.isArray(task.referenceParts) ? task.referenceParts : [];
+      if (!draft && !referenceParts.length) {
+        return { ok: false, text: '❌ Announcement content ya reference image empty hai — text/image bhejo ya `/announce` use karo!' };
       }
-      if (task.title && !/^#{1,3}\s/m.test(draft)) {
+      if (task.title && draft && !/^#{1,3}\s/m.test(draft)) {
         draft = `# :fx_crown: **${String(task.title).trim()}**\n\n${draft}`;
       }
       const channels = ann.resolveTargetChannels(guild, task.channels || task.target || task.channelId || 'announcements', channel);
@@ -1056,18 +1061,31 @@ async function executeAiPlannedTask(message, task, effectiveGuild = null) {
         return { ok: false, text: '❌ Target announcement channel nahi mila (`#announcements`, `#advertisement`, ya `both` likho).' };
       }
 
-      const pingMode = task.ping || (/@everyone/i.test(draft) ? 'auto' : 'none');
+      const pingMode = task.ping || (/@everyone/i.test(draft) ? 'auto' : 'spoiler_everyone');
+      const styleKey = ann.ANNOUNCEMENT_STYLES[task.style] ? task.style : (referenceParts.length ? 'recreate_ref' : 'auto_hype');
+      const tweakNote = String(task.tweak || task.instructions || '').trim();
       const client = message.client || guild.client;
-      const formatted = task.polish
-        ? await ann.polishAnnouncementWithGemini(draft, { guild, client, titleHint: task.title || '', pingMode })
+      const shouldPolish = Boolean(task.polish || task.style || tweakNote || referenceParts.length);
+      const formatted = shouldPolish
+        ? await ann.polishAnnouncementWithGemini(draft, {
+            guild,
+            client,
+            titleHint: task.title || '',
+            pingMode,
+            styleKey,
+            tweakNote,
+            referenceParts,
+          })
         : await ann.prepareAnnouncementText(draft, guild, client, { pingMode });
 
-      const files = [...(message.attachments?.values?.() || [])]
-        .filter(a => a?.url && (/^image\//i.test(a.contentType || '') || /\.(?:png|jpe?g|webp|gif)$/i.test(a.name || '')))
-        .slice(0, 4)
-        .map(a => ({ attachment: a.url, name: a.name || 'banner.png' }));
+      const files = task.attachUploadedImage
+        ? [...(message.attachments?.values?.() || [])]
+            .filter(a => a?.url && (/^image\//i.test(a.contentType || '') || /\.(?:png|jpe?g|webp|gif)$/i.test(a.name || '')))
+            .slice(0, 4)
+            .map(a => ({ attachment: a.url, name: a.name || 'banner.png' }))
+        : [];
 
-      if (task.preview) {
+      if (task.preview !== false) {
         const pid = ann.createPendingRecord({
           type: 'preview',
           actorId: author.id,
@@ -1075,19 +1093,23 @@ async function executeAiPlannedTask(message, task, effectiveGuild = null) {
           channelIds: channels.map(c => c.id),
           content: formatted,
           rawDraft: draft,
+          titleHint: task.title || '',
+          styleKey,
           pingMode,
+          referenceParts,
           files,
         });
         const targetLabel = channels.map(c => `<#${c.id}>`).join(' & ');
+        const styleBadge = ann.ANNOUNCEMENT_STYLES[styleKey]?.label || styleKey;
         return {
           ok: true,
           previewPayload: {
-            content: `**Preview Ready** → ${targetLabel}\n\n${formatted.slice(0, 1750)}`,
-            components: ann.buildPreviewComponents(pid, true),
+            content: `**Announcement Preview** (${styleBadge}) → ${targetLabel}\n\n${formatted.slice(0, 1700)}`,
+            components: ann.buildPreviewComponents(pid, true, styleKey),
             files,
             allowedMentions: { parse: [], repliedUser: false },
           },
-          text: `📣 **Preview Ready** for ${targetLabel} — niche button se **Post Announcement** dabao!`,
+          text: `📣 **Preview Ready** for ${targetLabel} — Modify/Style-Switch/Post buttons use karo!`,
         };
       }
 
@@ -1116,6 +1138,106 @@ async function executeAiPlannedTask(message, task, effectiveGuild = null) {
         components: ann.buildUndoComponent(undoId),
       };
     }
+
+    if (act === 'dm_reply' || act === 'proxy_send') {
+      if (author.id !== FOUNDER_ID && author.id !== VAULT_OWNER_ID) {
+        return { ok: false, text: '🔒 Direct DM / Personal-behalf reply sending sirf **DANGERxDEV** aur **Vault_OP** ke liye active hai!' };
+      }
+      const replyBody = String(task.content || task.message || '').trim();
+      if (!replyBody) {
+        return { ok: false, text: '❌ Reply message empty hai — batao kya bhejna hai!' };
+      }
+
+      const client = message.client || guild.client;
+      const targetHint = String(task.target || task.targetUserId || task.username || '').trim();
+      let targetMember = targetHint ? await resolveTargetMember(guild, message, targetHint, targetHint) : null;
+      let targetChannelId = task.channelId || null;
+      let targetMessageId = task.replyToMessageId || null;
+
+      // Also inspect Founder Radar recent alerts if owner refers to someone who just pinged them!
+      if ((!targetMember || !targetChannelId) && author.id === FOUNDER_ID) {
+        const recentAlerts = founderRadar.getRecentFounderAlerts(8).slice().reverse();
+        const needle = targetHint.toLowerCase().replace(/^@/, '');
+        const matchedAlert = recentAlerts.find(a =>
+          !needle ||
+          String(a.authorId) === needle ||
+          String(a.username || '').toLowerCase().includes(needle) ||
+          String(a.authorLabel || '').toLowerCase().includes(needle)
+        ) || recentAlerts[0];
+        if (matchedAlert) {
+          if (!targetMember) {
+            targetMember = guild.members.cache.get(matchedAlert.authorId) || await guild.members.fetch(matchedAlert.authorId).catch(() => null);
+          }
+          if (!targetChannelId && matchedAlert.channelId) targetChannelId = matchedAlert.channelId;
+          const jumpM = String(matchedAlert.jumpUrl || '').match(/\/(\d{17,20})$/);
+          if (!targetMessageId && jumpM) targetMessageId = jumpM[1];
+        }
+      }
+
+      const destMode = String(task.destination || (message.guild ? 'channel' : 'dm')).toLowerCase();
+      if (!targetMember && destMode === 'dm') {
+        return { ok: false, text: '❌ Target member nahi mila — user ka exact `@name` ya ID do.' };
+      }
+
+      let destChannel = null;
+      if (destMode === 'channel') {
+        destChannel = (targetChannelId && guild.channels.cache.get(targetChannelId)) ||
+          (task.channel ? ann.resolveTargetChannels(guild, task.channel, channel)[0] : null) ||
+          (message.guild ? channel : null);
+        if (!destChannel || typeof destChannel.send !== 'function') {
+          return { ok: false, text: '❌ Target server channel nahi mila.' };
+        }
+      }
+
+      const senderName = author.id === FOUNDER_ID ? 'DANGERxDEV' : 'Vault_OP';
+      const sendNow = Boolean(task.sendNow);
+
+      if (!sendNow) {
+        const dmId = ann.createPendingRecord({
+          type: 'dm_proxy',
+          actorId: author.id,
+          guildId: guild.id,
+          destMode,
+          targetUserId: targetMember?.id || null,
+          targetLabel: targetMember?.displayName || targetMember?.user?.username || targetHint || 'Member',
+          channelId: destChannel?.id || null,
+          replyToMessageId: targetMessageId || null,
+          content: replyBody,
+          senderName,
+        });
+        const destLabel = destMode === 'dm'
+          ? `DM → <@${targetMember.id}> (\`${targetMember.user.username}\`)`
+          : `<#${destChannel.id}>${targetMember ? ` (to <@${targetMember.id}>)` : ''}`;
+        return {
+          ok: true,
+          previewPayload: {
+            content: `💬 **Reply-On-Behalf Preview** (${destLabel})\n\n${replyBody.slice(0, 1750)}`,
+            components: ann.buildDmProxyPreviewComponents(dmId),
+            allowedMentions: { parse: [], repliedUser: false },
+          },
+          text: `💬 **Preview Ready** for ${destLabel}`,
+        };
+      }
+
+      if (destMode === 'dm') {
+        const u = targetMember?.user || await client.users.fetch(targetMember.id).catch(() => null);
+        if (!u) return { ok: false, text: '❌ User DM fetch nahi ho saka.' };
+        await u.send({
+          content: `💬 **Message from ${senderName}:**\n${replyBody}`,
+          allowedMentions: { parse: [] },
+        });
+        return { ok: true, text: `📤 **Sent DM** to <@${u.id}> (\`${u.username}\`) on your behalf!` };
+      }
+
+      const sent = await destChannel.send({
+        content: targetMember && !new RegExp(`<@!?${targetMember.id}>`).test(replyBody)
+          ? `<@${targetMember.id}> ${replyBody}`
+          : replyBody,
+        reply: targetMessageId ? { messageReference: targetMessageId, failIfNotExists: false } : undefined,
+        allowedMentions: targetMember ? { users: [targetMember.id], repliedUser: true } : { parse: [] },
+      });
+      return { ok: true, text: `📤 **Posted Reply** in <#${destChannel.id}> → https://discord.com/channels/${guild.id}/${destChannel.id}/${sent.id}` };
+    }
   } catch (err) {
     return { ok: false, text: `⚠️ Task error: ${err.message}` };
   }
@@ -1126,7 +1248,7 @@ async function handleTaskButtonInteraction(interaction, fallbackGuild = null) {
   const { customId, user } = interaction;
   const guild = interaction.guild || fallbackGuild;
 
-  if (customId.startsWith('ann_post:') || customId.startsWith('ann_repolish:') || customId.startsWith('ann_cancel:') || customId.startsWith('ann_undo:')) {
+  if (customId.startsWith('ann_post:') || customId.startsWith('ann_modify:') || customId.startsWith('ann_repolish:') || customId.startsWith('ann_cancel:') || customId.startsWith('ann_undo:')) {
     const [kind, recId] = customId.split(':');
     const rec = ann.getPendingRecord(recId);
     if (!rec) {
@@ -1140,6 +1262,32 @@ async function handleTaskButtonInteraction(interaction, fallbackGuild = null) {
       return true;
     }
 
+    if (kind === 'ann_modify') {
+      const modal = new ModalBuilder()
+        .setCustomId(`ann_modify_modal:${recId}`)
+        .setTitle('Modify / Improve Announcement');
+      const tweakInput = new TextInputBuilder()
+        .setCustomId('ann_tweak_note')
+        .setLabel('What should I improve or change?')
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(false)
+        .setMaxLength(1000)
+        .setPlaceholder('e.g. Make it punchier & shorter, change prize to ₹500, add 8PM IST, recreate hype...');
+      const draftInput = new TextInputBuilder()
+        .setCustomId('ann_direct_body')
+        .setLabel('Direct Text Edit (Optional — or leave as-is)')
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(false)
+        .setMaxLength(2000)
+        .setValue(String(rec.content || '').slice(0, 2000));
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(tweakInput),
+        new ActionRowBuilder().addComponents(draftInput)
+      );
+      await interaction.showModal(modal);
+      return true;
+    }
+
     if (kind === 'ann_cancel') {
       ann.deletePendingRecord(recId);
       await interaction.update({ content: '❎ Announcement cancelled — kuch post nahi hua.', embeds: [], components: [] }).catch(() => {});
@@ -1148,16 +1296,22 @@ async function handleTaskButtonInteraction(interaction, fallbackGuild = null) {
 
     if (kind === 'ann_repolish') {
       await interaction.deferUpdate().catch(() => {});
+      const styleKey = rec.styleKey || 'recreate_ref';
       const polished = await ann.polishAnnouncementWithGemini(rec.rawDraft || rec.content, {
         guild: targetGuild,
         client: interaction.client,
+        titleHint: rec.titleHint || '',
         pingMode: rec.pingMode || 'spoiler_everyone',
+        styleKey,
+        referenceParts: rec.referenceParts || [],
+        previousOutput: rec.content || '',
       });
       rec.content = polished;
       const targetLabel = (rec.channelIds || []).map(id => `<#${id}>`).join(' & ');
+      const styleBadge = ann.ANNOUNCEMENT_STYLES[styleKey]?.label || styleKey;
       await interaction.editReply({
-        content: `**Updated Preview** → ${targetLabel}\n\n${polished.slice(0, 1750)}`,
-        components: ann.buildPreviewComponents(recId, true),
+        content: `**Updated Preview** (${styleBadge}) → ${targetLabel}\n\n${polished.slice(0, 1700)}`,
+        components: ann.buildPreviewComponents(recId, true, styleKey),
         allowedMentions: { parse: [] },
       }).catch(() => {});
       return true;
@@ -1267,6 +1421,172 @@ async function handleTaskButtonInteraction(interaction, fallbackGuild = null) {
     return true;
   }
 
+  if (customId.startsWith('dm_proxy_send:') || customId.startsWith('dm_proxy_edit:') || customId.startsWith('dm_proxy_cancel:')) {
+    const [kind, dmId] = customId.split(':');
+    const rec = ann.getPendingRecord(dmId);
+    if (!rec) {
+      await interaction.reply({ content: '⌛ Reply preview expired.', flags: MessageFlags.Ephemeral }).catch(() => {});
+      return true;
+    }
+    if (rec.actorId !== user.id) {
+      await interaction.reply({ content: '❌ Sirf owner jisne yeh reply banaya wahi send kar sakta hai.', flags: MessageFlags.Ephemeral }).catch(() => {});
+      return true;
+    }
+    if (kind === 'dm_proxy_cancel') {
+      ann.deletePendingRecord(dmId);
+      await interaction.update({ content: '❎ Reply cancelled.', components: [] }).catch(() => {});
+      return true;
+    }
+    if (kind === 'dm_proxy_edit') {
+      const modal = new ModalBuilder()
+        .setCustomId(`dm_proxy_modal:${dmId}`)
+        .setTitle('Edit Reply Before Sending');
+      const inp = new TextInputBuilder()
+        .setCustomId('dm_proxy_text')
+        .setLabel('Your Reply Message')
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(true)
+        .setMaxLength(1800)
+        .setValue(String(rec.content || '').slice(0, 1800));
+      modal.addComponents(new ActionRowBuilder().addComponents(inp));
+      await interaction.showModal(modal);
+      return true;
+    }
+    if (kind === 'dm_proxy_send') {
+      await interaction.deferUpdate().catch(() => {});
+      ann.deletePendingRecord(dmId);
+      const targetGuild = guild || interaction.client.guilds.cache.get(rec.guildId);
+      if (rec.destMode === 'dm') {
+        const u = await interaction.client.users.fetch(rec.targetUserId).catch(() => null);
+        if (!u) {
+          await interaction.editReply({ content: '❌ Target user DM unreachable.', components: [] }).catch(() => {});
+          return true;
+        }
+        await u.send({ content: `💬 **Message from ${rec.senderName}:**\n${rec.content}`, allowedMentions: { parse: [] } });
+        await interaction.editReply({ content: `📤 **Sent DM** to <@${u.id}> (\`${u.username}\`):\n> ${rec.content.slice(0, 400)}`, components: [], allowedMentions: { parse: [] } }).catch(() => {});
+        return true;
+      }
+      const ch = targetGuild?.channels?.cache?.get(rec.channelId);
+      if (!ch) {
+        await interaction.editReply({ content: '❌ Target channel not found.', components: [] }).catch(() => {});
+        return true;
+      }
+      const sent = await ch.send({
+        content: rec.targetUserId && !new RegExp(`<@!?${rec.targetUserId}>`).test(rec.content)
+          ? `<@${rec.targetUserId}> ${rec.content}`
+          : rec.content,
+        reply: rec.replyToMessageId ? { messageReference: rec.replyToMessageId, failIfNotExists: false } : undefined,
+        allowedMentions: rec.targetUserId ? { users: [rec.targetUserId], repliedUser: true } : { parse: [] },
+      });
+      await interaction.editReply({ content: `📤 **Posted Reply** in <#${ch.id}> → https://discord.com/channels/${targetGuild.id}/${ch.id}/${sent.id}`, components: [], allowedMentions: { parse: [] } }).catch(() => {});
+      return true;
+    }
+  }
+
+  return false;
+}
+
+async function handleTaskSelectInteraction(interaction, fallbackGuild = null) {
+  const { customId, user } = interaction;
+  if (!customId.startsWith('ann_style:')) return false;
+  const recId = customId.split(':')[1];
+  const rec = ann.getPendingRecord(recId);
+  if (!rec) {
+    await interaction.reply({ content: '⌛ Announcement session expired — `/announce` dobara chalao.', flags: MessageFlags.Ephemeral }).catch(() => {});
+    return true;
+  }
+  const targetGuild = interaction.guild || fallbackGuild || interaction.client.guilds.cache.get(rec.guildId);
+  const member = targetGuild ? (targetGuild.members.cache.get(user.id) || await targetGuild.members.fetch(user.id).catch(() => null)) : null;
+  if (rec.actorId !== user.id && !isTopAuthority(member, targetGuild)) {
+    await interaction.reply({ content: '❌ Sirf author ya admin style switch kar sakta hai.', flags: MessageFlags.Ephemeral }).catch(() => {});
+    return true;
+  }
+
+  const styleKey = interaction.values?.[0] || 'auto_hype';
+  await interaction.deferUpdate().catch(() => {});
+  rec.styleKey = styleKey;
+  const styled = await ann.polishAnnouncementWithGemini(rec.rawDraft || rec.content, {
+    guild: targetGuild,
+    client: interaction.client,
+    titleHint: rec.titleHint || '',
+    pingMode: rec.pingMode || 'spoiler_everyone',
+    styleKey,
+    referenceParts: rec.referenceParts || [],
+    previousOutput: styleKey === 'format_only' ? '' : (rec.content || ''),
+  });
+  rec.content = styled;
+  const targetLabel = (rec.channelIds || []).map(id => `<#${id}>`).join(' & ');
+  const styleBadge = ann.ANNOUNCEMENT_STYLES[styleKey]?.label || styleKey;
+  await interaction.editReply({
+    content: `**Announcement Preview** (${styleBadge}) → ${targetLabel}\n\n${styled.slice(0, 1700)}`,
+    components: ann.buildPreviewComponents(recId, true, styleKey),
+    allowedMentions: { parse: [] },
+  }).catch(() => {});
+  return true;
+}
+
+async function handleTaskModalInteraction(interaction, fallbackGuild = null) {
+  const { customId, user } = interaction;
+  if (customId.startsWith('ann_modify_modal:')) {
+    const recId = customId.split(':')[1];
+    const rec = ann.getPendingRecord(recId);
+    if (!rec) {
+      await interaction.reply({ content: '⌛ Announcement session expired.', flags: MessageFlags.Ephemeral }).catch(() => {});
+      return true;
+    }
+    const targetGuild = interaction.guild || fallbackGuild || interaction.client.guilds.cache.get(rec.guildId);
+    const tweakNote = interaction.fields.getTextInputValue('ann_tweak_note')?.trim() || '';
+    const directBody = interaction.fields.getTextInputValue('ann_direct_body')?.trim() || '';
+    await interaction.deferUpdate().catch(() => {});
+
+    const styleKey = rec.styleKey || 'auto_hype';
+    let updated;
+    if (tweakNote) {
+      updated = await ann.polishAnnouncementWithGemini(rec.rawDraft || directBody || rec.content, {
+        guild: targetGuild,
+        client: interaction.client,
+        titleHint: rec.titleHint || '',
+        pingMode: rec.pingMode || 'spoiler_everyone',
+        styleKey,
+        tweakNote,
+        referenceParts: rec.referenceParts || [],
+        previousOutput: directBody || rec.content,
+      });
+    } else {
+      updated = await ann.prepareAnnouncementText(directBody || rec.content, targetGuild, interaction.client, { pingMode: rec.pingMode || 'spoiler_everyone' });
+    }
+    rec.content = updated;
+    const targetLabel = (rec.channelIds || []).map(id => `<#${id}>`).join(' & ');
+    const styleBadge = ann.ANNOUNCEMENT_STYLES[styleKey]?.label || styleKey;
+    await interaction.editReply({
+      content: `**Modified Preview** (${styleBadge}) → ${targetLabel}\n\n${updated.slice(0, 1700)}`,
+      components: ann.buildPreviewComponents(recId, true, styleKey),
+      allowedMentions: { parse: [] },
+    }).catch(() => {});
+    return true;
+  }
+
+  if (customId.startsWith('dm_proxy_modal:')) {
+    const dmId = customId.split(':')[1];
+    const rec = ann.getPendingRecord(dmId);
+    if (!rec) {
+      await interaction.reply({ content: '⌛ Reply session expired.', flags: MessageFlags.Ephemeral }).catch(() => {});
+      return true;
+    }
+    const edited = interaction.fields.getTextInputValue('dm_proxy_text')?.trim();
+    if (edited) rec.content = edited;
+    await interaction.deferUpdate().catch(() => {});
+    const destLabel = rec.destMode === 'dm'
+      ? `DM → <@${rec.targetUserId}> (\`${rec.targetLabel}\`)`
+      : `<#${rec.channelId}>`;
+    await interaction.editReply({
+      content: `💬 **Edited Reply Preview** (${destLabel})\n\n${rec.content.slice(0, 1750)}`,
+      components: ann.buildDmProxyPreviewComponents(dmId),
+      allowedMentions: { parse: [], repliedUser: false },
+    }).catch(() => {});
+    return true;
+  }
+
   return false;
 }
 
@@ -1292,4 +1612,6 @@ module.exports = {
   tryFastDiscordTask,
   executeAiPlannedTask,
   handleTaskButtonInteraction,
+  handleTaskSelectInteraction,
+  handleTaskModalInteraction,
 };
